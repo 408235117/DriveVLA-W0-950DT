@@ -250,6 +250,12 @@ class NpuProfilerCallback(TrainerCallback):
     def __init__(self, trace_dir: str, level: int = 0):
         self._trace_dir = trace_dir
         self._level = level
+
+    @classmethod
+    def from_training_args(cls, trace_dir, level, training_args):
+        # skip_first=30: 前30步跳过
+        # wait=0, warmup=0, active=10: 采集step30-39共10步
+        return cls(trace_dir, level)
         self._prof = None
 
     def _build(self):
@@ -261,8 +267,8 @@ class NpuProfilerCallback(TrainerCallback):
                 ],
                 with_stack=False,
                 record_shapes=True,
-                profile_memory=False,
-                schedule=torch_npu.profiler.schedule(wait=0, warmup=0, active=20, repeat=1, skip_first=0),
+                profile_memory=True,
+                schedule=torch_npu.profiler.schedule(wait=0, warmup=0, active=10, repeat=1, skip_first=30),
                 experimental_config=torch_npu.profiler._ExperimentalConfig(
                     profiler_level=torch_npu.profiler.ProfilerLevel.Level2,
                     aic_metrics=torch_npu.profiler.AiCMetrics.PipeUtilization,
@@ -281,8 +287,8 @@ class NpuProfilerCallback(TrainerCallback):
                 ],
                 with_stack=False,
                 record_shapes=True,
-                profile_memory=False,
-                schedule=torch_npu.profiler.schedule(wait=0, warmup=0, active=30, repeat=1, skip_first=0),
+                profile_memory=True,
+                schedule=torch_npu.profiler.schedule(wait=0, warmup=0, active=10, repeat=1, skip_first=30),
                 experimental_config=torch_npu.profiler._ExperimentalConfig(
                     profiler_level=torch_npu.profiler.ProfilerLevel.Level1
                 ),
@@ -290,7 +296,7 @@ class NpuProfilerCallback(TrainerCallback):
             )
         return torch_npu.profiler.profile(
             activities=[torch_npu.profiler.ProfilerActivity.NPU],
-            schedule=torch_npu.profiler.schedule(wait=0, warmup=0, active=30, repeat=1, skip_first=0),
+            schedule=torch_npu.profiler.schedule(wait=0, warmup=0, active=10, repeat=1, skip_first=30),
             on_trace_ready=torch_npu.profiler.tensorboard_trace_handler(self._trace_dir),
         )
 
@@ -577,7 +583,7 @@ class LoggingTrainer(tf.Trainer):
             device_synchronize()
 
         # Only proceed with logging if we have indices and are in training mode
-        if indices is not None and self.is_in_train:
+        if indices is not None and self.is_in_train and self.state.global_step % self.args.logging_steps == 0 and not getattr(self.args, "skip_inference", False):
             if dist.is_initialized():
                 # 🔥 CRITICAL: ALL processes must participate in this collective operation
                 gathered_indices_list = [None] * dist.get_world_size()
@@ -1090,10 +1096,17 @@ def train():
         if _device_type == "npu":
             lvl = training_args.npu_profiler_level
             trace_dir = osp.join(osp.abspath(training_args.output_dir), "npu_profile" if lvl == 0 else f"npu_profile_level{lvl}")
-            trainer.add_callback(NpuProfilerCallback(trace_dir, lvl))
+            trainer.add_callback(NpuProfilerCallback.from_training_args(trace_dir, lvl, training_args))
             print(f"[NpuProfiler] torch_npu profiler level {lvl} active — traces → {trace_dir}")
         else:
             print(f"[NpuProfiler] --npu_profiling requires NPU (got {_device_type}) — ignored")
+
+    # NPU Metrics: non-invasive mem/power monitoring
+    try:
+        from npu_metrics_callback import NpuMetricsCallback
+        trainer.add_callback(NpuMetricsCallback())
+    except ImportError:
+        pass
 
 
     # Check if resuming from checkpoint
