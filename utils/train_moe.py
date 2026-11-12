@@ -414,9 +414,10 @@ class LoggingTrainer(tf.Trainer):
                 if hasattr(self, '_flops') and self._flops.enabled and hasattr(self, '_last_flops'):
                     step_time = logs.get("time_elapsed", 0)
                     if step_time > 0:
-                        achieved, mfu = self._flops.compute_mfu(step_time)
+                        achieved, mfu, hfu = self._flops.compute_mfu(step_time)
                         logs["achieved_tflops"] = round(achieved, 1)
                         logs["mfu_pct"] = round(mfu, 1)
+                        logs["hfu_pct"] = round(hfu, 1)
                 if hasattr(self, '_hbm') and self._hbm.enabled and self._hbm._records:
                     snap = self._hbm._records[-1]
                     logs["hbm_peak_gb"] = snap["max_allocated_gb"]

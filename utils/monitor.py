@@ -9,7 +9,19 @@ DriveVLA-W0 训练监控增强模块
 环境变量：
     DRIVEVLA_MONITOR_HBM=1     启用HBM显存采集
     DRIVEVLA_MFU_FLAG=1        启用MFU精确计算（forward hook统计FLOPs）
-    DRIVEVLA_PEAK_TFLOPS=486.354  单卡BF16峰值算力（TFLOPS）
+    DRIVEVLA_PEAK_TFLOPS=432      单卡Cube(矩阵乘)单元BF16峰值算力（TFLOPS）
+                                 口径自洽：分子只统计matmul（Cube单元执行），分母用Cube峰值，不用Cube+Vector混合值486.354
+    DRIVEVLA_GC_ON=1/0         手动覆盖梯度检查点开关（不设则自动扫描model.gradient_checkpointing）
+    GC_SKIP_LAST_LAYERS=N      最后N层不重计算（默认0，即全部层重计算）
+
+HFU口径（硬件实际FLOPs，含梯度检查点重算）：
+    开启梯度检查点时，被检查点化的层在反向阶段重算一次前向，多出
+        rec_frac × (层内一次前向)，其中 rec_frac = (L - gc_skip) / L。
+    层内前向 = hook 统计的 nn.Linear + 层内 fused (gateup/qkv)；lm_head 不在
+    checkpoint 层内，不参与重算。
+    HFU_flops = MFU_flops + rec_frac × 层内一次前向
+    HFU = HFU_flops / (单步耗时 × 卡数 × 单卡峰值)
+    未开启梯度检查点时 rec_frac = 0，即 HFU = MFU。
 
 使用方式：
     在train_moe.py的LoggingTrainer中初始化
@@ -93,11 +105,27 @@ class FlopsCounter:
         self.forward_flops_trainable = 0
         self.forward_flops_frozen = 0
         self._extra_flops_trainable = 0
-        self._peak_tflops = float(os.getenv("DRIVEVLA_PEAK_TFLOPS", "486.354"))
+        self._peak_tflops = float(os.getenv("DRIVEVLA_PEAK_TFLOPS", "432"))  # Cube单元峰值(分子全是matmul)
         self._seen_modules = set()
+        self._dbg_step = 0
+        # HFU: gradient checkpointing recompute ratio
+        # Emu3 decoder 固定 32 层；GC_SKIP_LAST_LAYERS=N 表示最后 N 层不重计算
+        _L = 32
+        self._num_layers = _L
+        self._gc_skip = int(os.getenv("GC_SKIP_LAST_LAYERS", "0"))
+        # 默认梯度检查点全开（Emu3 训练默认开启 GC）；可由 DRIVEVLA_GC_ON=0 显式关闭
+        self._gc_on = True
+        self._update_recompute_ratio()
         self._fused_gateup = os.getenv("EMU3_FUSED_GATEUP", "0") == "1"
         self._fused_qkv = os.getenv("EMU3_FUSED_QKV", "0") == "1" and os.getenv("EMU3_ATTN_BSH", "0") != "1"
         self._lm_head_not_hooked = os.getenv("EMU3_LMHEAD_HOOKED", "0") != "1"
+        # HFU 精确重算拆分：层内 fused (gateup/qkv) 会随 checkpoint 层重算；lm_head 不重算
+        self._extra_layer_flops = 0.0   # 层内 fused 一次前向
+        self._extra_lmhead_flops = 0.0  # lm_head 一次前向（层外，不重算）
+        # lm_head 重复计数诊断：hook 实际统计到的 lm_head 量级 vs extra 补的 lmhead_extra
+        # 若 _lmhead_hook_flops 与 _extra_lmhead_flops 同量级 → lm_head 被算两次
+        self._lmhead_modules = set()   # attach 时识别的 lm_head module id
+        self._lmhead_hook_flops = 0.0  # hook 统计到的 lm_head FLOPs（本步）
 
     def _add(self, module, flops):
         w = getattr(module, "weight", None)
@@ -112,16 +140,49 @@ class FlopsCounter:
             return
         self._seen_modules.add(mid)
         rows = inputs[0].numel() // module.in_features
-        self._add(module, 2.0 * rows * module.in_features * module.out_features)
+        flops = 2.0 * rows * module.in_features * module.out_features
+        # 诊断：单独累计 lm_head 被 hook 统计到的量级
+        if mid in self._lmhead_modules:
+            self._lmhead_hook_flops += flops
+        self._add(module, flops)
+
+    def _update_recompute_ratio(self):
+        """根据 GC 开关与 gc_skip 计算 recompute_ratio。"""
+        L = self._num_layers
+        if self._gc_on and L > 0:
+            recompute_layers = max(0, L - self._gc_skip)
+            self._recompute_ratio = 1.0 + recompute_layers / L / 3.0
+        else:
+            self._recompute_ratio = 1.0
 
     def attach(self, model):
         if not self.enabled:
             return
+        # 默认 GC 全开；仅当显式设置 DRIVEVLA_GC_ON 时才覆盖
+        _manual = os.getenv("DRIVEVLA_GC_ON")
+        if _manual is not None:
+            self._gc_on = _manual == "1"
+            self._update_recompute_ratio()
+        # 用 named_modules 识别 lm_head（名字含 'lm_head'），记录其 id 用于重复计数诊断
+        _lmhead_found = []
+        for name, m in model.named_modules():
+            if isinstance(m, torch.nn.Linear) and "lm_head" in name:
+                self._lmhead_modules.add(id(m))
+                _lmhead_found.append((name, m.in_features, m.out_features))
         for m in model.modules():
             if isinstance(m, torch.nn.Linear):
                 h = m.register_forward_hook(self._linear_hook)
                 self._hooks.append(h)
-        print(f"[FLOPS] Attached hooks to {len(self._hooks)} Linear layers")
+        _diag = ""
+        if os.getenv("DRIVEVLA_LMHEAD_DIAG") == "1":
+            _diag = f", lm_head_identified={len(_lmhead_found)}"
+            for nm, inf, outf in _lmhead_found:
+                _diag += f"\n  [LMHEAD_DIAG] {nm}: in={inf} out={outf}"
+        print(f"[FLOPS] Attached hooks to {len(self._hooks)} Linear layers, "
+              f"GC={'ON' if self._gc_on else 'OFF'}, "
+              f"L={self._num_layers}, gc_skip={self._gc_skip}, "
+              f"recompute_ratio={self._recompute_ratio:.4f}"
+              f"{_diag}")
 
     def detach(self):
         for h in self._hooks:
@@ -132,6 +193,9 @@ class FlopsCounter:
         self.forward_flops_trainable = 0
         self.forward_flops_frozen = 0
         self._extra_flops_trainable = 0
+        self._extra_layer_flops = 0.0
+        self._extra_lmhead_flops = 0.0
+        self._lmhead_hook_flops = 0.0
         self._seen_modules.clear()
 
     def add_extra_flops(self, model_config, tokens_per_step, labels_numel=None):
@@ -147,17 +211,32 @@ class FlopsCounter:
         kv_dim = model_config.num_key_value_heads * head_dim
         rows = tokens_per_step
         rows_ce = labels_numel if labels_numel else tokens_per_step - 32
-        extra = 0
+        layer_extra = 0.0   # 层内 fused（gateup/qkv），随 checkpoint 层重算
+        lmhead_extra = 0.0   # lm_head（层外，不重算）
         if self._fused_gateup:
-            extra += 2.0 * rows * H * (2 * I) * L
+            layer_extra += 2.0 * rows * H * (2 * I) * L
         if self._fused_qkv:
-            extra += 2.0 * rows * H * (q_dim + 2 * kv_dim) * L
+            layer_extra += 2.0 * rows * H * (q_dim + 2 * kv_dim) * L
         if self._lm_head_not_hooked:
-            extra += 2.0 * rows_ce * H * V
+            lmhead_extra += 2.0 * rows_ce * H * V
+        self._extra_layer_flops = layer_extra
+        self._extra_lmhead_flops = lmhead_extra
+        extra = layer_extra + lmhead_extra
         self._extra_flops_trainable = extra
         if os.getenv("DRIVEVLA_FLOP_DEBUG") == "1":
             pct = extra / (self.forward_flops_trainable + extra + 1e-9) * 100
-            print(f"[FLOP_DEBUG] hook={self.forward_flops_trainable:.3e} extra={extra:.3e} ({pct:.1f}%) total={self.forward_flops_trainable+extra:.3e}")
+            # lm_head 重复计数诊断：对比 hook 实际统计到的 lm_head 与 extra 补的 lmhead_extra
+            # lmhead_hook≈0 且 lmhead_extra>0 → lm_head 没被 hook 到，extra 补一次（正确）
+            # lmhead_hook≈lmhead_extra 且都>0 → lm_head 被算两次（重复，需修）
+            _dup = "DUP!" if (self._lmhead_hook_flops > 0
+                              and abs(self._lmhead_hook_flops - lmhead_extra) / max(lmhead_extra, 1) < 0.3
+                              and lmhead_extra > 0) else "ok"
+            print(f"[FLOP_DEBUG] hook={self.forward_flops_trainable:.3e} extra={extra:.3e} ({pct:.1f}%) "
+                  f"layer_extra={layer_extra:.3e} lmhead_extra={lmhead_extra:.3e} "
+                  f"lmhead_hook={self._lmhead_hook_flops:.3e} [{_dup}] "
+                  f"total={self.forward_flops_trainable+extra:.3e} "
+                  f"GC={'ON' if self._gc_on else 'OFF'} L={self._num_layers} gc_skip={self._gc_skip} "
+                  f"recompute_ratio={self._recompute_ratio:.4f}")
 
     @property
     def model_training_flops(self):
@@ -171,15 +250,28 @@ class FlopsCounter:
             step_time_sec: 单步耗时（秒）
             num_cards: 卡数（默认8）
         Returns:
-            (achieved_tflops, mfu_pct)
+            (achieved_tflops, mfu_pct, hfu_pct)
         """
         if not self.enabled or step_time_sec <= 0:
-            return 0.0, 0.0
+            return 0.0, 0.0, 0.0
         flops = self.model_training_flops
         peak = self._peak_tflops * 1e12
         achieved_tflops = flops / (step_time_sec * 1e12)
         mfu = flops / (step_time_sec * peak) * 100.0
-        return achieved_tflops, mfu
+        # HFU 精确重算：只对被 checkpoint 的层内前向补回一次重算，lm_head 不重算。
+        # 层内一次前向 = hook 统计的 Linear + 层内 fused (gateup/qkv)
+        if self._gc_on and self._num_layers > 0:
+            rec_frac = max(0, self._num_layers - self._gc_skip) / self._num_layers
+        else:
+            rec_frac = 0.0
+        layer_fwd_once = self.forward_flops_trainable + self._extra_layer_flops
+        hfu_flops = flops + rec_frac * layer_fwd_once
+        hfu = hfu_flops / (step_time_sec * peak) * 100.0
+        print(f"[MFU] achieved={achieved_tflops:.2f}TFLOPS, "
+              f"MFU={mfu:.2f}%, HFU={hfu:.2f}% "
+              f"(GC={'ON' if self._gc_on else 'OFF'}, L={self._num_layers}, "
+              f"gc_skip={self._gc_skip}, rec_frac={rec_frac:.3f})")
+        return achieved_tflops, mfu, hfu
 
 
 # ============================================================
@@ -193,5 +285,8 @@ def build_monitor():
     if hbm.enabled or flops.enabled:
         print(f"[MONITOR] HBM={'ON' if hbm.enabled else 'OFF'}, "
               f"FLOPS={'ON' if flops.enabled else 'OFF'}, "
-              f"Peak={flops._peak_tflops}TFLOPS")
+              f"Peak={flops._peak_tflops}TFLOPS, "
+              f"GC={'ON' if flops._gc_on else 'OFF'}, "
+              f"L={flops._num_layers}, gc_skip={flops._gc_skip}, "
+              f"recompute_ratio={flops._recompute_ratio:.4f}")
     return hbm, flops

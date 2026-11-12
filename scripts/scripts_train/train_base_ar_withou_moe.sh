@@ -19,12 +19,14 @@ set -e
 # ============================================================
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 
-DEFAULT_MODEL_NAME_OR_PATH="$ROOT/pretrained_models/Emu3-Stage1"
+# 模型/数据实际位于 code/ 目录（test/ 下为空），固化为默认值，外层无需每次传路径
+_CODE_ROOT="/mnt/sfs_turbo/zjj/driverVLA-W0/code"
+DEFAULT_MODEL_NAME_OR_PATH="$_CODE_ROOT/pretrained_models/Emu3-Stage1"
 DEFAULT_MODEL_CONFIG_PATH="$ROOT/configs/moe_fast_video.json"
 DEFAULT_ACTION_TOKENIZER_PATH="$ROOT/configs/fast"
-DEFAULT_DEEPSPEED_CONFIG="$ROOT/scripts/sft/zero3_offload.json"
-DEFAULT_DATA_PATH="$ROOT/data/navsim/processed_data/meta/navsim_emu_vla_256_144_trainval_pre_1s.pkl"
-DEFAULT_TEST_DATA_PATH="$ROOT/data/navsim/processed_data/meta/navsim_emu_vla_256_144_test_pre_1s.pkl"
+DEFAULT_DEEPSPEED_CONFIG="$ROOT/scripts/sft/zero2_noffload.json"
+DEFAULT_DATA_PATH="$_CODE_ROOT/data/navsim/processed_data/meta/navsim_emu_vla_256_144_trainval_pre_1s.pkl"
+DEFAULT_TEST_DATA_PATH="$_CODE_ROOT/data/navsim/processed_data/meta/navsim_emu_vla_256_144_test_pre_1s.pkl"
 DEFAULT_OUTPUT_DIR="$ROOT/logs/train_base_ar_$(date +%Y%m%d_%H%M%S)_${NNODES:-1}node_rank${NODE_RANK:-0}"
 DEFAULT_INPUT_NUM_FRAME="1"
 
@@ -61,31 +63,34 @@ HASH_FLAG=""
 LOG_SUBMODULE_TIME=false
 SUBMODULE_FLAG=""
 NO_SAVE_FLAG=""
-LOGGING_STEPS=10
+LOGGING_STEPS=1
 WARMUP_STEPS=50
-ZERO_STAGE=${ZERO_STAGE:-3}
+ZERO_STAGE=${ZERO_STAGE:-2}
 LEARNING_RATE=1e-5
 MAX_GRAD_NORM=5.0
 ADAM_EPSILON=1e-6
 CONSTANT_LR=false
 NPU_PROFILING=false
+PROFILING=false
 NO_SAVE_WEIGHTS=false
 NPU_PROFILER_LEVEL=0
+PERF_MONITOR=false
 
 export CPU_AFFINITY_CONF=1
 export EMU3_NPU_RMSNORM=1
 export EMU3_NPU_SWIGLU=1
 export EMU3_NPU_ROPE=1
 export EMU3_NPU_ADD_RMSNORM=1
+export EMU3_NPU_FUSED_ADAMW=1
 # NPU fused ops and GC config (env var with defaults)
 export EMU3_FUSED_CE=${EMU3_FUSED_CE:-1}
 export EMU3_CE_ONLINE=${EMU3_CE_ONLINE:-0}
 export EMU3_FUSED_GATEUP=${EMU3_FUSED_GATEUP:-1}
-export EMU3_FUSED_QKV=${EMU3_FUSED_QKV:-1}
+export EMU3_FUSED_QKV=${EMU3_FUSED_QKV:-0}
 export EMU3_ATTN_BSH=${EMU3_ATTN_BSH:-1}
 export EMU3_SAVE_QKV=${EMU3_SAVE_QKV:-0}
 export EMU3_SAVE_DOWN=${EMU3_SAVE_DOWN:-0}
-export GC_SKIP_LAST_LAYERS=${GC_SKIP_LAST_LAYERS:-6}
+export GC_SKIP_LAST_LAYERS=${GC_SKIP_LAST_LAYERS:-4}
 
 echo  "======= GC_SKIP_LAST_LAYERS is $GC_SKIP_LAST_LAYERS"
 
@@ -94,16 +99,16 @@ export HCCL_IFNAME=${HCCL_IFNAME:-enp39s0f3}
 export HCCL_CONNECT_TIMEOUT=${HCCL_CONNECT_TIMEOUT:-7200}
 export HCCL_EXEC_TIMEOUT=${HCCL_EXEC_TIMEOUT:-7200}
 
-# Performance monitoring
-export DRIVEVLA_MFU_FLAG=${DRIVEVLA_MFU_FLAG:-1}
-export DRIVEVLA_MONITOR_HBM=${DRIVEVLA_MONITOR_HBM:-1}
-export DRIVEVLA_PEAK_TFLOPS=${DRIVEVLA_PEAK_TFLOPS:-486.354}
-export DRIVEVLA_FLOP_DEBUG=${DRIVEVLA_FLOP_DEBUG:-1}
-export GC_SELECTIVE_CE=${GC_SELECTIVE_CE:-0}
-
-export DRIVEVLA_MFU_FLAG=${DRIVEVLA_MFU_FLAG:-1}
-export DRIVEVLA_MONITOR_HBM=${DRIVEVLA_MONITOR_HBM:-1}
-export DRIVEVLA_PEAK_TFLOPS=${DRIVEVLA_PEAK_TFLOPS:-486.354}
+# Performance monitoring (MFU/HFU): only enabled via --perf_monitor
+# 分子只统计 matmul(Cube 单元),分母用 Cube 峰值 432 TFLOPS,口径自洽
+if [ "$PERF_MONITOR" = true ]; then
+  export DRIVEVLA_MFU_FLAG=${DRIVEVLA_MFU_FLAG:-1}
+  export DRIVEVLA_MONITOR_HBM=${DRIVEVLA_MONITOR_HBM:-1}
+  export DRIVEVLA_PEAK_TFLOPS=${DRIVEVLA_PEAK_TFLOPS:-432}
+  export DRIVEVLA_FLOP_DEBUG=${DRIVEVLA_FLOP_DEBUG:-1}
+  export GC_SELECTIVE_CE=${GC_SELECTIVE_CE:-0}
+  echo "[PERF] performance monitoring enabled (MFU/HFU, Cube peak=432 TFLOPS)"
+fi
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -131,13 +136,15 @@ while [[ $# -gt 0 ]]; do
     --shuffle_train_data)     SHUFFLE_TRAIN_DATA="$2";       shift 2 ;;
     --deterministic)          DETERMINISTIC=true;            shift ;;
     --log_data_hash)         LOG_DATA_HASH=true;            shift ;;
-	  --log_submodule_time)    LOG_SUBMODULE_TIME=true;       shift ;;
+    --log_submodule_time)    LOG_SUBMODULE_TIME=true;       shift ;;
     --logging_steps)          LOGGING_STEPS="$2";            shift 2 ;;
     --warmup_steps)           WARMUP_STEPS="$2";             shift 2 ;;
     --skip_inference)         SKIP_INFERENCE=true;           shift ;;
     --constant_lr)            CONSTANT_LR=true;               shift ;;
     --npu_profiling)          NPU_PROFILING=true;             shift ;;
     --npu_profiler_level)     NPU_PROFILER_LEVEL="$2";        shift 2 ;;
+    --profiling)              PROFILING="$2";                 shift 2 ;;
+    --perf_monitor)           PERF_MONITOR=true;              shift ;;
     --learning_rate)          LEARNING_RATE="$2";             shift 2 ;;
     --max_grad_norm)          MAX_GRAD_NORM="$2";             shift 2 ;;
     --adam_epsilon)           ADAM_EPSILON="$2";              shift 2 ;;
@@ -150,13 +157,13 @@ while [[ $# -gt 0 ]]; do
       echo "  --model_config_path        <path>  ($DEFAULT_MODEL_CONFIG_PATH)"
       echo "  --action_tokenizer_path    <path>  ($DEFAULT_ACTION_TOKENIZER_PATH)"
       echo "  --deepspeed_config         <path>  ($DEFAULT_DEEPSPEED_CONFIG)"
-      echo "  --zero_stage               <int>   (3) — shortcut: 2→zero2_offload, 3→zero3_offload"
+      echo "  --zero_stage               <int>   (2) — shortcut: 2→zero2_noffload, 3→zero3_offload"
       echo "  --data_path                <path>  ($DEFAULT_DATA_PATH)"
       echo "  --test_data_path           <path>  ($DEFAULT_TEST_DATA_PATH)"
       echo "  --output_dir               <path>  ($DEFAULT_OUTPUT_DIR)"
       echo "  --ngpus                    <int>   (8)"
       echo "  --master_port              <int>   (23457)"
-      echo "  --batch_size               <int>   (6)"
+      echo "  --batch_size               <int>   (1)"
       echo "  --exp_name                 <str>   (train_base_ar)"
       echo "  --input_num_frame          <int>   (1)"
       echo "  --fp                       <str>   (bf16) — bf16, fp16, or fp32"
@@ -170,8 +177,8 @@ while [[ $# -gt 0 ]]; do
       echo "  --shuffle_train_data      <bool>  (true) — true=shuffle, false=deterministic (NPU/GPU alignment)"
       echo "  --deterministic                   Strict reproducibility (NPU vs GPU debug)"
       echo "  --log_data_hash                   Log SHA256 hash per batch for cross-platform data verification"
-	    echo "  --log_submodule_time              Log per-submodule forward times for profiling"
-      echo "  --logging_steps            <int>   (10)"
+      echo "  --log_submodule_time              Log per-submodule forward times for profiling"
+      echo "  --logging_steps            <int>   (1)"
       echo "  --warmup_steps             <int>   (50)"
       echo "  --skip_inference                   Skip inference after training"
       echo "  --constant_lr                      Use constant LR (no decay, no warmup)"
@@ -196,6 +203,10 @@ done
 [ "$LOG_DATA_HASH" = true ] && HASH_FLAG="--log_data_hash"
 [ "$LOG_SUBMODULE_TIME" = true ] && SUBMODULE_FLAG="--log_submodule_time"
 [ "$NPU_PROFILING" = true ] && NPU_PROFILING_FLAG="--npu_profiling --npu_profiler_level $NPU_PROFILER_LEVEL"
+# 外层 --profiling true 时统一开启 NPU trace 采集（profiler_level=2）
+if [ "$PROFILING" = true ] && [ "$NPU_PROFILING" = false ]; then
+  NPU_PROFILING_FLAG="--npu_profiling --npu_profiler_level 2"
+fi
 [ "$NO_SAVE_WEIGHTS" = true ] && NO_SAVE_FLAG="--no_save_weights"
 # Data shuffling: true → shuffle (default), false → deterministic order (NPU/GPU alignment)
 SHUFFLE_FLAG="--dataloader_shuffle $SHUFFLE_TRAIN_DATA"
@@ -251,11 +262,14 @@ fi
 # --deepspeed_config takes priority if explicitly given.
 if [ "$DEEPSPEED_CONFIG_EXPLICIT" = false ]; then
   case "$ZERO_STAGE" in
-    2) DEEPSPEED_CONFIG="$ROOT/scripts/sft/zero2_offload.json" ;;
+    2) DEEPSPEED_CONFIG="$ROOT/scripts/sft/zero2_noffload.json" ;;
     3) DEEPSPEED_CONFIG="$ROOT/scripts/sft/zero3_offload.json" ;;
     *) echo "ERROR: --zero_stage must be 2 or 3 (got '$ZERO_STAGE')"; exit 1 ;;
   esac
 fi
+# Export ZERO_STAGE 供 Python 子进程(train_moe.py)按值 import 对应 monitor：
+#   ZERO_STAGE=3 → monitor_zero3(解析式)；其余 → monitor(hook 式)。
+export ZERO_STAGE
 
 # ============================================================
 # Fix: symlink train/ → utils/
