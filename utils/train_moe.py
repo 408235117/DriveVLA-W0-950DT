@@ -14,6 +14,7 @@ import transformers as tf
 from drivevla_datasets import Emu3SFTDataset
 import sys
 import hashlib
+import itertools
 import json
 import torch.distributed as dist
 from datetime import datetime
@@ -136,7 +137,7 @@ def _install_grad_clip_hook():
     _CLIP_PATCHED = True
 
 
-from monitor import build_monitor
+from monitor import build_monitor, hbm_trace, hbm_pool_snapshot  # hbm_trace/pool: 训练前显存轨迹+池块尺寸(受 perf_monitor 控制)
 # ===== GC Diagnostic =====
 import os as _d_os, json as _d_json
 from collections import defaultdict as _d_dd
@@ -244,19 +245,19 @@ class NpuProfilerCallback(TrainerCallback):
     a single fully-warmed trace.
 
     level 0 (default): NPU activity only, minimal overhead.
-    level 1: CPU+NPU activities, record_shapes=True, profiler_level=Level1 —
-    richer trace (op shapes), higher overhead.
+    level 1: CPU+NPU activities, record_shapes=False, profiler_level=Level1 —
+    op_statistic/timeline 由 activities=NPU 生成, 不依赖 record_shapes。
+    record_shapes/profile_memory 是双机 ZeRO-2 HBM 临界 OOM 头号嫌疑 (见 task47/49/51), 关闭。
     """
     def __init__(self, trace_dir: str, level: int = 0):
         self._trace_dir = trace_dir
         self._level = level
+        self._prof = None
 
     @classmethod
     def from_training_args(cls, trace_dir, level, training_args):
-        # skip_first=30: 前30步跳过
-        # wait=0, warmup=0, active=10: 采集step30-39共10步
+        # skip_first=30: 前30步跳过; wait=0, warmup=0/5, active=10/20: 采集 step30-39/49
         return cls(trace_dir, level)
-        self._prof = None
 
     def _build(self):
         if self._level >= 2:
@@ -266,9 +267,9 @@ class NpuProfilerCallback(TrainerCallback):
                     torch_npu.profiler.ProfilerActivity.NPU,
                 ],
                 with_stack=False,
-                record_shapes=True,
-                profile_memory=True,
-                schedule=torch_npu.profiler.schedule(wait=0, warmup=0, active=10, repeat=1, skip_first=30),
+                record_shapes=False,
+                profile_memory=False,
+                schedule=torch_npu.profiler.schedule(wait=0, warmup=0, active=20, repeat=1, skip_first=30),
                 experimental_config=torch_npu.profiler._ExperimentalConfig(
                     profiler_level=torch_npu.profiler.ProfilerLevel.Level2,
                     aic_metrics=torch_npu.profiler.AiCMetrics.PipeUtilization,
@@ -276,6 +277,9 @@ class NpuProfilerCallback(TrainerCallback):
                     op_attr=False,
                     gc_detect_threshold=10,
                     data_simplification=False,
+                    sys_interconnection=True,  # 采集 HCCS/PCIE 链路级传输量（transit_size），供各 rank 间通信量分析
+                    sys_io=True,  # 采集 NIC/RoCE(RDMA) 链路级传输量/带宽，多机跨节点 RDMA 流量靠此 bean 解析，填补 CommAnalyzerMatrix/Bandwidth
+                    export_type=torch_npu.profiler.ExportType.Db,  # Db 模式才完整解析 CommAnalyzerMatrix(逐对热力图 src/dst_rank+transit_size+bandwidth) 与 CommAnalyzerBandwidth；Text/Trace 模式两表为空
                 ),
                 on_trace_ready=torch_npu.profiler.tensorboard_trace_handler(self._trace_dir),
             )
@@ -286,11 +290,17 @@ class NpuProfilerCallback(TrainerCallback):
                     torch_npu.profiler.ProfilerActivity.NPU,
                 ],
                 with_stack=False,
-                record_shapes=True,
-                profile_memory=True,
-                schedule=torch_npu.profiler.schedule(wait=0, warmup=0, active=10, repeat=1, skip_first=30),
+                record_shapes=False,
+                profile_memory=False,
+                schedule=torch_npu.profiler.schedule(wait=0, warmup=5, active=10, repeat=1, skip_first=30),
                 experimental_config=torch_npu.profiler._ExperimentalConfig(
-                    profiler_level=torch_npu.profiler.ProfilerLevel.Level1
+                    profiler_level=torch_npu.profiler.ProfilerLevel.Level1,
+                    aic_metrics=torch_npu.profiler.AiCMetrics.PipeUtilization,
+                    op_attr=False,
+                    gc_detect_threshold=10,
+                    sys_interconnection=True,  # 采集 HCCS/RDMA 链路级传输量（transit_size/带宽），供各 rank 通信量一致性与热力图分析
+                    sys_io=True,  # 采集 NIC/RoCE(RDMA) 链路级传输量/带宽，多机跨节点 RDMA 流量靠此 bean 解析，填补 CommAnalyzerMatrix/Bandwidth
+                    export_type=torch_npu.profiler.ExportType.Db,  # Db 模式才完整解析 CommAnalyzerMatrix(逐对热力图 src/dst_rank+transit_size+bandwidth) 与 CommAnalyzerBandwidth；Text/Trace 模式两表为空
                 ),
                 on_trace_ready=torch_npu.profiler.tensorboard_trace_handler(self._trace_dir),
             )
@@ -394,6 +404,66 @@ class LoggingTrainer(tf.Trainer):
             _install_grad_clip_hook()
             self._raw_grad_norm_cb = _RawGradNormCallback(self)
             self.add_callback(self._raw_grad_norm_cb)
+
+    def get_train_dataloader(self):
+        """确定性数据路径 (opt-in, 非 invasive)。
+
+        环境变量 ``DRIVEVLA_DET_FIXED_RANGE`` 非零时启用: 用 ``_FixedRepeatSampler``
+        固定前 N 个样本循环, 且**直接构造 DataLoader (不经 ``accelerator.prepare``)**,
+        绕过 DDP 分片 → 每个 rank 每个 step 拿到同一批固定样本。env 未设时走
+        ``super().get_train_dataloader()`` (默认行为, 零改动)。
+
+        - ``DRIVEVLA_DET_FIXED_RANGE``: 固定样本数 N (建议 = per_device_batch_size)。
+        - ``DRIVEVLA_DET_DIAG=1``: 额外打印首批索引哈希, 便于事后逐 rank 核对数据一致。
+
+        可观察性: 构造时打印 ``[DET_DATA]`` 行 (rank/N/total/batch_size/bypass),
+        事后可从各 rank 日志确认是否启用 + 参数。
+        """
+        _fixed_env = os.environ.get('DRIVEVLA_DET_FIXED_RANGE', '0')
+        if not _fixed_env or _fixed_env == '0':
+            return super().get_train_dataloader()
+
+        dataset = self.train_dataset
+        if dataset is None or not has_length(dataset):
+            return super().get_train_dataloader()
+
+        fixed_n = int(_fixed_env)
+        total = len(dataset)
+        sampler = _FixedRepeatSampler(dataset, fixed_n, total)
+
+        _rank = dist.get_rank() if dist.is_initialized() else 0
+        _bs = self.args.per_device_train_batch_size
+        _steps_per_epoch = max(1, total // _bs) if _bs else 0
+        print(
+            f"[DET_DATA] rank={_rank} fixed_range=N={fixed_n} total={total} "
+            f"batch_size={_bs} steps_per_epoch={_steps_per_epoch} "
+            f"bypass_accelerator_prepare=True (DRIVEVLA_DET_FIXED_RANGE={_fixed_env})",
+            flush=True,
+        )
+
+        # 直接构造 DataLoader, 不经 accelerator.prepare (该步才是 DDP 分片所在)。
+        dataloader = DataLoader(
+            dataset,
+            batch_size=self._train_batch_size,
+            sampler=sampler,
+            collate_fn=self.data_collator,
+            drop_last=self.args.dataloader_drop_last,
+            num_workers=self.args.dataloader_num_workers,
+            pin_memory=self.args.dataloader_pin_memory,
+            persistent_workers=self.args.dataloader_persistent_workers,
+        )
+
+        # 事后核对: 首批索引的哈希 (各 rank 应相同 → 数据一致印证)
+        if os.environ.get('DRIVEVLA_DET_DIAG', '0') == '1':
+            try:
+                _first = next(iter(sampler))
+                _first_batch = list(itertools.islice(itertools.cycle(sampler._base), _bs))
+                _h = hashlib.sha256(str(_first_batch).encode()).hexdigest()[:16]
+                print(f"[DET_DIAG] rank={_rank} first_batch_idx_hash={_h} first={_first_batch[:8]}...", flush=True)
+            except Exception as _e:
+                print(f"[DET_DIAG] rank={_rank} diag failed: {_e}", flush=True)
+
+        return dataloader
 
     def log(self, logs: dict, start_time=None) -> None:
         self._inject_grad_clip_logs(logs)
@@ -576,6 +646,12 @@ class LoggingTrainer(tf.Trainer):
         # HBM snapshot after compute
         if hasattr(self, '_hbm') and self._hbm.enabled:
             self._hbm.snapshot(f"step{self.state.global_step}_end")
+            # 池内 block 尺寸: 仅 step1 详打(确立池结构)+step2 验稳态, 其余不采
+            gs = self.state.global_step
+            if gs == 1:
+                hbm_pool_snapshot(f"step{gs}_end", detail=True)
+            elif gs == 2:
+                hbm_pool_snapshot(f"step{gs}_end", detail=False)
 
         # ponytail: flush device stream so DeepSpeed get_global_grad_norm()
         # returns the actual gradient (not 0.0) on all platforms. Without this,
@@ -584,12 +660,15 @@ class LoggingTrainer(tf.Trainer):
             device_synchronize()
 
         # Only proceed with logging if we have indices and are in training mode
+        # DRIVEVLA_SKIP_INDICES_GATHER=1: 跳过跨 rank all_gather_object(indices), 仅 rank0 用本地 indices。
+        # 诊断用: 该 host 侧 object gather (logging_steps=1 每步触发) 可能放大 AR 跨 rank 不均衡。
+        _skip_gather = os.environ.get('DRIVEVLA_SKIP_INDICES_GATHER', '0') == '1'
         if indices is not None and self.is_in_train and self.state.global_step % self.args.logging_steps == 0 and not getattr(self.args, "skip_inference", False):
-            if dist.is_initialized():
+            if dist.is_initialized() and not _skip_gather:
                 # 🔥 CRITICAL: ALL processes must participate in this collective operation
                 gathered_indices_list = [None] * dist.get_world_size()
                 dist.all_gather_object(gathered_indices_list, indices.cpu().tolist())
-                
+
                 # Only the main process will log the consolidated data
                 if self.state.is_world_process_zero:
                     # Flatten the list of lists into a single list
@@ -597,7 +676,7 @@ class LoggingTrainer(tf.Trainer):
                     # Put the data into the queue for the logging thread to process.
                     self.log_queue.put((self.state.global_step, consolidated_indices))
             else:
-                # Non-distributed case: only main process logs
+                # Non-distributed case (或 SKIP_INDICES_GATHER=1): only main process logs
                 if self.state.is_world_process_zero:
                     consolidated_indices = indices.cpu().tolist()
                     self.log_queue.put((self.state.global_step, consolidated_indices))
@@ -648,6 +727,34 @@ class LoggingTrainer(tf.Trainer):
             self.log_queue.put(None)
             # Wait for the logging thread to finish its work
             self.logging_thread.join()
+
+
+class _FixedRepeatSampler(torch.utils.data.Sampler):
+    """固定范围循环 sampler: 取前 ``fixed_n`` 个样本循环, 产出 ``total`` 个索引。
+
+    用于数据确定性测试: 绕过 ``accelerator.prepare`` 的 DDP 分片 (见
+    ``WeightedSamplerTrainer.get_train_dataloader``), 使每个 rank 每个 step 拿到**同一批
+    固定样本**。当 ``fixed_n == per_device_train_batch_size`` 时, 每个 step 恰好是
+    一整轮 ``range(fixed_n)``, 因此 step 间与 rank 间数据完全恒定 —— 消除数据/计算/
+    通信量波动, 使线性度对比 (1→2→4 节点) 与快慢卡分析只隔离通信开销。
+
+    - ``__getitem__(index)`` 需是 index 的纯函数 (``use_flip=False`` 默认即满足),
+      否则同 index 仍可能产出不同输出。
+    - 非 invasive: 仅在 ``DRIVEVLA_DET_FIXED_RANGE`` 显式启用时构造, 不影响默认数据路径。
+    """
+
+    def __init__(self, data_source, fixed_n: int, total: int):
+        self.data_source = data_source
+        self.fixed_n = max(1, int(fixed_n))
+        self.total = int(total)
+        # 每次 __iter__ 重建 cycle, 保证多次 epoch 一致 (确定性)
+        self._base = list(range(min(self.fixed_n, len(data_source))))
+
+    def __iter__(self):
+        return itertools.islice(itertools.cycle(self._base), self.total)
+
+    def __len__(self):
+        return self.total
 
 
 class WeightedSamplerTrainer(Trainer):
@@ -1065,7 +1172,9 @@ def train():
     )
 
     # Initialize model
+    hbm_trace("before_load_model")
     model = load_model(model_args, model_config, training_args)
+    hbm_trace("after_load_model")
 
     if training_args.deterministic:
         disable_model_dropout(model)
@@ -1091,6 +1200,65 @@ def train():
             tokenizer=tokenizer,
         )
 
+    hbm_trace("after_trainer_init")
+
+    # ── odd/even optimizer-step CPU-stall diagnosis (env-gated, rank0-only) ──
+    # 奇偶707ms 100%在optimizer-step gap (allReduce末→weight allGather), NPU空转(free)等CPU.
+    # 本块在rank0用wallclock计时ZeroOptimizer.step的各子阶段, 定位奇数步哪个子op暴涨:
+    #   norm=scaled_global_norm, adam=_optimizer_step(每组1次), ag=all_gather_dp_groups,
+    #   rest=flatten/clip/copy (inline, = step_total - norm - sum(adam) - ag).
+    # 用法: DRIVEVLA_OPTSTEP_TIME=1 启动; 输出 [OPTSTEP] s{step} norm=.. adam=.. ag=.. rest=.. tot=..
+    if os.environ.get('DRIVEVLA_OPTSTEP_TIME', '0') == '1' and _device_type == "npu":
+        import time as _otime, types as _otypes
+        from deepspeed.runtime.zero import stage_1_and_2 as _zmod
+        _eng = getattr(trainer, "deepspeed", None) or getattr(trainer, "model_wrapped", None)
+        _zo = getattr(_eng, "optimizer", None)
+        _is_r0 = (not dist.is_initialized()) or dist.get_rank() == 0
+        if _zo is not None and _is_r0:
+            _acc = {"norm": 0.0, "adam": 0.0, "ag": 0.0}
+
+            def _wrap_method(obj, attr, acc_key):
+                _orig = getattr(obj, attr)  # bound method (self captured)
+                def _w(*a, **kw):
+                    _t0 = _otime.time()
+                    _r = _orig(*a, **kw)
+                    _acc[acc_key] += _otime.time() - _t0
+                    return _r
+                setattr(obj, attr, _w)
+
+            # instance methods (bound) — self captured via getattr
+            _wrap_method(_zo, "scaled_global_norm", "norm")
+            _wrap_method(_zo, "_optimizer_step", "adam")
+            # module global function — step() references _zmod.all_gather_dp_groups
+            _orig_ag = _zmod.all_gather_dp_groups
+            def _ag_w(*a, **kw):
+                _t0 = _otime.time()
+                _r = _orig_ag(*a, **kw)
+                _acc["ag"] += _otime.time() - _t0
+                return _r
+            _zmod.all_gather_dp_groups = _ag_w
+
+            _orig_step = _zo.step  # bound method
+            def _step_wrapped(closure=None):
+                for k in _acc:
+                    _acc[k] = 0.0
+                _t0 = _otime.time()
+                _r = _orig_step(closure=closure)
+                _tot = _otime.time() - _t0
+                try:
+                    _gs = _eng.global_step
+                except Exception:
+                    _gs = "?"
+                _rest = max(0.0, _tot - _acc["norm"] - _acc["adam"] - _acc["ag"])
+                print(f"[OPTSTEP] s{_gs} norm={_acc['norm']*1e3:.0f}ms "
+                      f"adam={_acc['adam']*1e3:.0f}ms ag={_acc['ag']*1e3:.0f}ms "
+                      f"rest={_rest*1e3:.0f}ms tot={_tot*1e3:.0f}ms", flush=True)
+                return _r
+            _zo.step = _step_wrapped
+            print("[OPTSTEP] optimizer-step sub-op timing enabled on rank0 "
+                  "(norm/adam/ag/rest, ms). Watch for one sub-op bursting on odd steps.",
+                  flush=True)
+
     # NPU-only profiling (opt-in via --npu_profiling). Trace dir under
     # output_dir so a run's traces live with the run.
     if training_args.npu_profiling:
@@ -1103,12 +1271,44 @@ def train():
             print(f"[NpuProfiler] --npu_profiling requires NPU (got {_device_type}) — ignored")
 
     # NPU Metrics: non-invasive mem/power monitoring
-    try:
-        from npu_metrics_callback import NpuMetricsCallback
-        trainer.add_callback(NpuMetricsCallback())
-    except ImportError:
-        pass
+    # 已关闭: NpuMetricsCallback 每10步打印 mem_allocated/mem_reserved/max_reserved,
+    # 虽为轻量快照(非 profiler profile_memory), 但为保持日志干净 + 隔离采集变量, 暂关闭。
+    # 需要时取消下面注释即可恢复。
+    # try:
+    #     from npu_metrics_callback import NpuMetricsCallback
+    #     trainer.add_callback(NpuMetricsCallback())
+    # except ImportError:
+    #     pass
 
+
+    # 训练前显存碎片整理: init 阶段留下的碎片化缓存会让首步 kernel launch
+    # (如 GatherElements) 偶发 OOM (errno 361001)。empty_cache+gc 归还显存留余量。
+    device_synchronize()
+    device_empty_cache()
+    gc.collect()
+    device_empty_cache()
+    device_synchronize()
+    if dist.is_initialized() and dist.get_rank() == 0:
+        print("[MEM] 训练启动前显存清理完成 (empty_cache → gc → empty_cache → sync)")
+    hbm_trace("after_mem_cleanup")
+
+    # 预热默认组 HCCL communicator: overlap=false 时该 communicator 惰性初始化推迟到
+    # step1（HBM 高且碎片化），此处 dummy all_gather 在 HBM 低点提前建好，避 step1 OOM。
+    # DRIVEVLA_HCCL_PREHEAT=0 可关。
+    if os.environ.get('DRIVEVLA_HCCL_PREHEAT', '1') != '0' and dist.is_initialized():
+        _dev = training_args.device
+        _warm = torch.zeros(1, device=_dev)
+        _out = [torch.zeros(1, device=_dev) for _ in range(dist.get_world_size())]
+        dist.all_gather(_out, _warm)
+        dist.barrier()
+        del _warm, _out
+        device_empty_cache()
+        if dist.get_rank() == 0:
+            print("[HCCL] 默认组 communicator 预热完成 (dummy all_gather)")
+    hbm_trace("after_hccl_preheat")
+
+    hbm_trace("before_train", summary=True)
+    hbm_pool_snapshot("before_train")
 
     # Check if resuming from checkpoint
     if list(pathlib.Path(training_args.output_dir).glob("checkpoint-*")):

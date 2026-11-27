@@ -7,12 +7,19 @@ DriveVLA-W0 训练监控增强模块
 3. 通过环境变量控制开关，不影响现有训练
 
 环境变量：
-    DRIVEVLA_MONITOR_HBM=1     启用HBM显存采集
+    DRIVEVLA_MONITOR_HBM=1     启用HBM显存采集 (受 --perf_monitor 控制)
     DRIVEVLA_MFU_FLAG=1        启用MFU精确计算（forward hook统计FLOPs）
     DRIVEVLA_PEAK_TFLOPS=432      单卡Cube(矩阵乘)单元BF16峰值算力（TFLOPS）
                                  口径自洽：分子只统计matmul（Cube单元执行），分母用Cube峰值，不用Cube+Vector混合值486.354
     DRIVEVLA_GC_ON=1/0         手动覆盖梯度检查点开关（不设则自动扫描model.gradient_checkpointing）
     GC_SKIP_LAST_LAYERS=N      最后N层不重计算（默认0，即全部层重计算）
+
+    HBM 轨迹 (hbm_trace, 同受 DRIVEVLA_MONITOR_HBM/--perf_monitor 控制):
+    hbm_trace(tag, summary) 在 train_moe.py 训练前关键节点采样三路 HBM (allocated/reserved/npu-smi),
+    记录哪一步临时申请缓存/增加 OOM 风险。独立于 trainer (trainer 构造前可用)。
+    三路口径解释外侧 npu-smi ~93GB vs 内部 hbm_peak ~80GB 盲区:
+      reserved-allocated = 碎片库存 (empty_cache 可回收)
+      npu_smi-reserved   = 框架外占用 (不可回收, 含 CANN/HCCL/profiler/驱动)
 
 HFU口径（硬件实际FLOPs，含梯度检查点重算）：
     开启梯度检查点时，被检查点化的层在反向阶段重算一次前向，多出
@@ -28,6 +35,8 @@ HFU口径（硬件实际FLOPs，含梯度检查点重算）：
 """
 
 import os
+import re
+import subprocess
 import torch
 import torch_npu
 
@@ -35,6 +44,122 @@ try:
     import torch_npu
 except ImportError:
     torch_npu = None
+
+
+# ============================================================
+# 0. 训练前显存轨迹 (perf_monitor 控制, 独立于 trainer)
+# ============================================================
+# 在 train_moe.py 训练前关键节点采样三路 HBM, 记录哪一步临时申请缓存/增加 OOM 风险。
+# 不依赖 trainer._hbm (trainer 构造前可用), 与 HbmMonitor 同源门控(DRIVEVLA_MONITOR_HBM,
+# 即 --perf_monitor), 无需额外 env。
+#
+# 三路口径 (解决外侧 npu-smi ~93GB vs 内部 hbm_peak ~80GB 盲区):
+#   allocated   = torch.npu.memory_allocated()   活 tensor 字节 (内部 hbm_peak 同口径)
+#   reserved    = torch.npu.memory_reserved()    caching allocator 池 (含已释放未归还的碎片块)
+#   npu_smi     = npu-smi HBM-Usage              NPU 物理显存总占用 (含 CANN/HCCL/profiler/驱动)
+# 差值定位 OOM 风险:
+#   reserved - allocated = 碎片库存 (empty_cache 可回收)
+#   npu_smi  - reserved  = 框架外占用 (不可回收, 含 CANN runtime/HCCL buffer/profiler)
+
+_TRACE_ENABLED = os.getenv("DRIVEVLA_MONITOR_HBM") == "1"
+_TRACE_RECORDS: list[dict] = []
+
+
+def _npu_smi_hbm_mb() -> int:
+    """解析 npu-smi info 取当前 rank 对应 NPU 的 HBM-Usage(已用MB)。
+
+    npu-smi 每 NPU 占两行:
+      行1: | 0  | Ascend950DT | OK | ... 0 / 0 |          (Hugepages)
+      行2: |    |             | NA | ... 0 / 0   4736 / 98304 |   (Memory-Usage, HBM-Usage)
+    HBM-Usage 是行2最后一个 "N / N" 对的前一个数(已用)。
+    """
+    try:
+        import torch.distributed as dist
+        local_rank = dist.get_rank() % 8 if dist.is_initialized() else 0
+        out = subprocess.check_output(
+            ["npu-smi", "info"], stderr=subprocess.DEVNULL, timeout=10
+        ).decode(errors="ignore")
+        lines = out.splitlines()
+        idx = None
+        for i, l in enumerate(lines):
+            if l.lstrip().startswith(f"| {local_rank} "):
+                idx = i
+                break
+        if idx is None or idx + 1 >= len(lines):
+            return -1
+        target = lines[idx + 1]
+        pairs = re.findall(r"(\d+)\s*/\s*(\d+)", target)
+        if not pairs:
+            return -1
+        used, _total = pairs[-1]
+        return int(used)
+    except Exception:
+        return -1
+
+
+def hbm_trace(tag: str = "", summary: bool = False) -> dict | None:
+    """训练前关键节点采样三路 HBM 显存, 记录临时申请轨迹。
+
+    tag       阶段标签 (如 "after_load_model", "after_trainer_init", "before_train")
+    summary=True 时打印全部记录表格 + 峰值阶段定位 (rank0 only)
+
+    受 --perf_monitor 控制 (→ DRIVEVLA_MONITOR_HBM=1), 默认关零开销。
+    """
+    if not _TRACE_ENABLED:
+        return None
+    if torch_npu is None or not torch.npu.is_available():
+        return None
+    try:
+        import torch.distributed as dist
+        rank = dist.get_rank() if dist.is_initialized() else 0
+    except Exception:
+        rank = 0
+    dev = torch.device("npu", torch.npu.current_device())
+    torch.npu.synchronize()
+    allocated = torch.npu.memory_allocated(dev) / 1e9
+    reserved = torch.npu.memory_reserved(dev) / 1e9
+    peak = torch.npu.max_memory_allocated(dev) / 1e9
+    smi = _npu_smi_hbm_mb() / 1e3  # MB→GB
+    frac = reserved - allocated          # 碎片库存 (empty_cache 可回收)
+    ext = smi - reserved if smi > 0 else -1  # 框架外 (不可回收)
+    rec = {
+        "tag": tag,
+        "rank": rank,
+        "allocated_gb": round(allocated, 3),
+        "reserved_gb": round(reserved, 3),
+        "peak_allocated_gb": round(peak, 3),
+        "npu_smi_gb": round(smi, 3),
+        "frac_stock_gb": round(frac, 3),
+        "external_gb": round(ext, 3),
+    }
+    _TRACE_RECORDS.append(rec)
+    if rank == 0:
+        print(
+            f"[HBM_TRACE] {tag:22s} alloc={allocated:6.2f}GB "
+            f"reserved={reserved:6.2f}GB peak={peak:6.2f}GB "
+            f"smi={smi:6.2f}GB | 碎片={frac:5.2f}GB 框架外={ext:5.2f}GB",
+            flush=True,
+        )
+    if summary and rank == 0:
+        print("\n[HBM_TRACE] ====== 训练前显存轨迹汇总 ======")
+        print(f"{'阶段':24s} {'alloc':>7s} {'reserved':>9s} {'peak':>7s} {'smi':>7s} {'碎片':>6s} {'外占':>6s}")
+        for r in _TRACE_RECORDS:
+            print(f"{r['tag']:24s} {r['allocated_gb']:7.2f} {r['reserved_gb']:9.2f} "
+                  f"{r['peak_allocated_gb']:7.2f} {r['npu_smi_gb']:7.2f} "
+                  f"{r['frac_stock_gb']:6.2f} {r['external_gb']:6.2f}")
+        if _TRACE_RECORDS:
+            peak_smi = max(_TRACE_RECORDS, key=lambda r: r["npu_smi_gb"])
+            peak_alloc = max(_TRACE_RECORDS, key=lambda r: r["peak_allocated_gb"])
+            print(f"\n  ⚠ 物理峰值(smi): {peak_smi['tag']} = {peak_smi['npu_smi_gb']}GB")
+            print(f"  ⚠ tensor峰值(alloc): {peak_alloc['tag']} = {peak_alloc['peak_allocated_gb']}GB")
+            print(f"  ⚠ 最大碎片: {max(r['frac_stock_gb'] for r in _TRACE_RECORDS):.2f}GB "
+                  f"(empty_cache可回收)")
+            print(f"  ⚠ 最大框架外占: {max(r['external_gb'] for r in _TRACE_RECORDS):.2f}GB "
+                  f"(不可回收, 含CANN/HCCL/profiler)\n")
+    return rec
+
+
+
 
 
 # ============================================================
@@ -82,6 +207,67 @@ class HbmMonitor:
         for r in self._records:
             print(f"  {r['tag']}: alloc={r['allocated_gb']}GB, "
                   f"reserved={r['reserved_gb']}GB, peak={r['max_allocated_gb']}GB")
+
+
+def hbm_pool_snapshot(tag: str = "", detail: bool = False) -> dict | None:
+    """Dump caching allocator 池尺寸 (分析 cache 存了什么尺寸的块/碎片库存)。
+
+    受 --perf_monitor 控制 (DRIVEVLA_MONITOR_HBM=1)。
+    - 默认只打一行汇总: segments/reserved/active/free(可回收)
+    - detail=True 时额外打 block 尺寸直方图 (size_MB, state)
+    free = 池内 inactive 块之和 = empty_cache 可回收的碎片库存
+    active_allocated = 活 tensor; inactive = 池内空闲 (可复用/可回收, 不占新显存)
+    """
+    if not _TRACE_ENABLED:
+        return None
+    if torch_npu is None or not torch.npu.is_available():
+        return None
+    try:
+        snap = torch.npu.memory_snapshot()
+    except Exception as e:
+        print(f"[HBM_POOL] snapshot failed: {e}")
+        return None
+    if not snap:
+        return None
+    from collections import Counter
+    reserved = active = free = 0
+    blk = Counter()
+    for seg in snap:
+        reserved += seg.get("allocated_size", 0)
+        for b in seg.get("blocks", []):
+            sz = b.get("size", 0)
+            st = b.get("state", "?")
+            if isinstance(sz, (list, tuple)):
+                sz = int(sz[0]) if sz else 0
+            try:
+                sz = int(sz)
+            except Exception:
+                continue
+            blk[(sz, st)] += 1
+            if st == "active_allocated":
+                active += sz
+            else:
+                free += sz
+    try:
+        import torch.distributed as dist
+        rank = dist.get_rank() if dist.is_initialized() else 0
+    except Exception:
+        rank = 0
+    rec = {
+        "tag": tag, "rank": rank, "segments": len(snap),
+        "reserved_mb": round(reserved / 1e6, 0),
+        "active_mb": round(active / 1e6, 0),
+        "free_mb": round(free / 1e6, 0),  # 池内碎片库存 (empty_cache 可回收)
+    }
+    if rank == 0:
+        print(f"[HBM_POOL] {tag:20s} segs={rec['segments']} reserved={rec['reserved_mb']:.0f}MB "
+              f"active={rec['active_mb']:.0f}MB free(可回收)={rec['free_mb']:.0f}MB", flush=True)
+        if detail:
+            print(f"  block 直方图 (size_MB, state):", flush=True)
+            for (sz, st), n in sorted(blk.items(), key=lambda x: -x[0][0])[:15]:
+                print(f"    {sz/1e6:9.2f}MB  {st:18s} x{n}", flush=True)
+    return rec
+
 
 
 # ============================================================
