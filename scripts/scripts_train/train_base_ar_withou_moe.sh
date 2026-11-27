@@ -92,23 +92,42 @@ export EMU3_SAVE_QKV=${EMU3_SAVE_QKV:-0}
 export EMU3_SAVE_DOWN=${EMU3_SAVE_DOWN:-0}
 export GC_SKIP_LAST_LAYERS=${GC_SKIP_LAST_LAYERS:-4}
 
+# 跳过跨 rank all_gather_object(indices)（默认开）: 仅 rank0 用本地 indices，减少 host 侧 gather 开销
+export DRIVEVLA_SKIP_INDICES_GATHER=${DRIVEVLA_SKIP_INDICES_GATHER:-1}
+
+# 确定性数据 (非 invasive): DRIVEVLA_DET_FIXED_RANGE 非零 → 固定前 N 个样本循环 +
+# 绕过 DDP 分片, 使每 rank 每 step 拿同一批固定样本 (线性度对比/快慢卡隔离通信开销)。
+# 空=关闭(默认数据路径, 零改动)。线性度采集建议 = per_device_batch_size。
+export DRIVEVLA_DET_FIXED_RANGE=${DRIVEVLA_DET_FIXED_RANGE:-}
+export DRIVEVLA_DET_DIAG=${DRIVEVLA_DET_DIAG:-0}
+
 echo  "======= GC_SKIP_LAST_LAYERS is $GC_SKIP_LAST_LAYERS"
+echo  "======= DRIVEVLA_SKIP_INDICES_GATHER is $DRIVEVLA_SKIP_INDICES_GATHER"
+echo  "======= DRIVEVLA_DET_FIXED_RANGE is ${DRIVEVLA_DET_FIXED_RANGE:-<unset/off>}"
 
 # HCCL config
 export HCCL_IFNAME=${HCCL_IFNAME:-enp39s0f3}
+export HCCL_SOCKET_IFNAME=${HCCL_SOCKET_IFNAME:-enp39s0f3}
 export HCCL_CONNECT_TIMEOUT=${HCCL_CONNECT_TIMEOUT:-7200}
 export HCCL_EXEC_TIMEOUT=${HCCL_EXEC_TIMEOUT:-7200}
+# HCCL allreduce 算法: 默认 ring (v13 实测 fullmesh 未消除阶梯, 且额外资源开销, 回退默认)
+# 根因是 44 个 allReduce 同步点 × per-segment 计算抖动 → convoy effect (见 advice_report.txt)
+# 通过 reduce_bucket_size 调大减少同步点数量, 而非改 HCCL 算法
+# HCCL 多机通信资源版本（多机必需）
+export ASCEND_LOCAL_COMM_RES=${ASCEND_LOCAL_COMM_RES:-'{"version":"1.3"}'}
+# 多机调度 env（torchrun 读取；单机可省，默认 1/0/127.0.0.1/23457）
+export NNODES=${NNODES:-1}
+export NODE_RANK=${NODE_RANK:-0}
+export MASTER_ADDR=${MASTER_ADDR:-127.0.0.1}
+export MASTER_PORT=${MASTER_PORT:-23457}
+# NpuMetrics 周期采集：profiling 时关闭（保 trace 干净），默认 0
+export DRIVEVLA_NPU_METRICS_INTERVAL=${DRIVEVLA_NPU_METRICS_INTERVAL:-0}
+# Profiler 采集窗口 skip_first（clean train_moe.py 硬编码 30，此处导出供日志/诊断）
+export DRIVEVLA_PROF_SKIP_FIRST=${DRIVEVLA_PROF_SKIP_FIRST:-30}
 
-# Performance monitoring (MFU/HFU): only enabled via --perf_monitor
-# 分子只统计 matmul(Cube 单元),分母用 Cube 峰值 432 TFLOPS,口径自洽
-if [ "$PERF_MONITOR" = true ]; then
-  export DRIVEVLA_MFU_FLAG=${DRIVEVLA_MFU_FLAG:-1}
-  export DRIVEVLA_MONITOR_HBM=${DRIVEVLA_MONITOR_HBM:-1}
-  export DRIVEVLA_PEAK_TFLOPS=${DRIVEVLA_PEAK_TFLOPS:-432}
-  export DRIVEVLA_FLOP_DEBUG=${DRIVEVLA_FLOP_DEBUG:-1}
-  export GC_SELECTIVE_CE=${GC_SELECTIVE_CE:-0}
-  echo "[PERF] performance monitoring enabled (MFU/HFU, Cube peak=432 TFLOPS)"
-fi
+# Performance monitoring (MFU/HFU): --perf_monitor 解析见下方参数循环，
+# export 块必须在参数解析之后执行（PERF_MONITOR 才被 --perf_monitor 正确设置）。
+# 分子只统计 matmul(Cube 单元),分母用 Cube 峰值 432 TFLOPS,口径自洽。
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -198,15 +217,31 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# ---------- 参数解析之后执行: perf_monitor env 导出（修 FLOPS=OFF）----------
+# [PERF] 块原在参数解析之前, PERF_MONITOR 仍为 false → DRIVEVLA_MFU_FLAG 永不导出 → FLOPS=OFF。
+# 移到此处: --perf_monitor 已被上方 case 解析, PERF_MONITOR=true 时正确导出 MFU/HBM/FLOP_DEBUG。
+if [ "$PERF_MONITOR" = true ]; then
+  export DRIVEVLA_MFU_FLAG=${DRIVEVLA_MFU_FLAG:-1}
+  export DRIVEVLA_MONITOR_HBM=${DRIVEVLA_MONITOR_HBM:-1}
+  export DRIVEVLA_PEAK_TFLOPS=${DRIVEVLA_PEAK_TFLOPS:-432}
+  export DRIVEVLA_FLOP_DEBUG=${DRIVEVLA_FLOP_DEBUG:-1}
+  export GC_SELECTIVE_CE=${GC_SELECTIVE_CE:-0}
+  echo "[PERF] performance monitoring enabled (MFU/HFU, Cube peak=432 TFLOPS)"
+fi
+
 # Convert boolean flags to CLI arguments
 [ "$DETERMINISTIC" = true ] && DET_FLAG="--deterministic"
 [ "$LOG_DATA_HASH" = true ] && HASH_FLAG="--log_data_hash"
 [ "$LOG_SUBMODULE_TIME" = true ] && SUBMODULE_FLAG="--log_submodule_time"
 [ "$NPU_PROFILING" = true ] && NPU_PROFILING_FLAG="--npu_profiling --npu_profiler_level $NPU_PROFILER_LEVEL"
-# 外层 --profiling true 时统一开启 NPU trace 采集（profiler_level=2）
+# 外层 --profiling true 时统一开启 NPU trace 采集（profiler_level=1）
+# level1 比 level2 轻: 不带 l2_cache/record_shapes, 降双机 ZeRO-2 HBM 临界 OOM 风险
 if [ "$PROFILING" = true ] && [ "$NPU_PROFILING" = false ]; then
-  NPU_PROFILING_FLAG="--npu_profiling --npu_profiler_level 2"
+  NPU_PROFILING_FLAG="--npu_profiling --npu_profiler_level 1"
+  NPU_PROFILING=true
+  NPU_PROFILER_LEVEL=1
 fi
+# PROFILING=true 时 NPU_PROFILING/NPU_PROFILER_LEVEL 已回写，下方配置打印显示实际激活值（不再恒为 false/0）
 [ "$NO_SAVE_WEIGHTS" = true ] && NO_SAVE_FLAG="--no_save_weights"
 # Data shuffling: true → shuffle (default), false → deterministic order (NPU/GPU alignment)
 SHUFFLE_FLAG="--dataloader_shuffle $SHUFFLE_TRAIN_DATA"
@@ -277,12 +312,6 @@ export ZERO_STAGE
 ln -sf "$ROOT/utils" "$ROOT/train"
 
 export PYTHONPATH="$ROOT:$ROOT/reference/Emu3:$PYTHONPATH"
-
-# Reduce GPU memory fragmentation (suggested by PyTorch's OOM message)
-# Only applies to CUDA — harmless but meaningless on NPU.
-if [ "$DEVICE" != "npu" ]; then
-  export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-fi
 
 # Forward device preference to Python (auto / cuda / npu)
 export DEVICE
@@ -399,7 +428,7 @@ torchrun \
     --logging_steps "$LOGGING_STEPS" \
     --gradient_checkpointing True \
     --gradient_accumulation_steps 1 \
-    --torch_empty_cache_steps 1 \
+    --torch_empty_cache_steps 200 \
     --save_strategy "$([ "$SKIP_INFERENCE" = true ] && echo "no" || echo "steps")" \
     --save_steps "$SAVE_STEPS" \
     --eval_strategy "$EVAL_STRATEGY" \
