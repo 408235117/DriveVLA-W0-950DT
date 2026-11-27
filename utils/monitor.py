@@ -208,6 +208,30 @@ class HbmMonitor:
             print(f"  {r['tag']}: alloc={r['allocated_gb']}GB, "
                   f"reserved={r['reserved_gb']}GB, peak={r['max_allocated_gb']}GB")
 
+    # ── 步级监控: 封装 train_moe.py training_step 中的 HBM 采样, 避免训练入口堆叠监控代码 ──
+    def step_begin(self, step: int):
+        """训练步开始: 重置峰值 + 起点快照 (受 perf_monitor 控制, 关闭则 no-op)。"""
+        if not self.enabled:
+            return
+        self.reset_peak()
+        self.snapshot(f"step{step}_start")
+
+    def step_end(self, step: int):
+        """训练步结束: 终点快照 + 池块尺寸 (step1 详打确立池结构, step2 验稳态, 其余不采)。"""
+        if not self.enabled:
+            return
+        self.snapshot(f"step{step}_end")
+        if step == 1:
+            hbm_pool_snapshot(f"step{step}_end", detail=True)
+        elif step == 2:
+            hbm_pool_snapshot(f"step{step}_end", detail=False)
+
+    def peak_gb(self):
+        """最近一次快照的峰值显存 (GB); 无记录返回 None。"""
+        if self._records:
+            return self._records[-1]["max_allocated_gb"]
+        return None
+
 
 def hbm_pool_snapshot(tag: str = "", detail: bool = False) -> dict | None:
     """Dump caching allocator 池尺寸 (分析 cache 存了什么尺寸的块/碎片库存)。
@@ -267,6 +291,40 @@ def hbm_pool_snapshot(tag: str = "", detail: bool = False) -> dict | None:
             for (sz, st), n in sorted(blk.items(), key=lambda x: -x[0][0])[:15]:
                 print(f"    {sz/1e6:9.2f}MB  {st:18s} x{n}", flush=True)
     return rec
+
+
+
+
+# ============================================================
+# 训练前 HBM 轨迹记录器 (封装 hbm_trace/hbm_pool_snapshot, 受 perf_monitor 控制)
+# ============================================================
+
+class PreTrainHbmTracer:
+    """训练前关键节点 HBM 轨迹记录器 (受 --perf_monitor / DRIVEVLA_MONITOR_HBM 控制)。
+
+    封装 hbm_trace / hbm_pool_snapshot, 供 train_moe.py 训练入口在关键节点调用,
+    避免训练入口直接堆叠监控调用。关闭时 mark/summary/pool 均为 no-op, 零开销。
+    """
+
+    def __init__(self):
+        self.enabled = _TRACE_ENABLED
+
+    def mark(self, tag: str):
+        """在训练前关键节点 (load_model/trainer_init/mem_cleanup/hccl_preheat) 采样三路 HBM。"""
+        if self.enabled:
+            hbm_trace(tag)
+
+    def pool(self, tag: str, detail: bool = False):
+        """单独打一次池块尺寸快照 (默认汇总行, detail=True 加 block 直方图)。"""
+        if self.enabled:
+            hbm_pool_snapshot(tag, detail=detail)
+
+    def summary(self, tag: str = "before_train"):
+        """训练前轨迹收尾: 打印汇总表 + 池块尺寸快照。"""
+        if self.enabled:
+            hbm_trace(tag, summary=True)
+            hbm_pool_snapshot(tag)
+
 
 
 

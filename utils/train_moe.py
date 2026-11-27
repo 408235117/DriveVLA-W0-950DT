@@ -137,7 +137,7 @@ def _install_grad_clip_hook():
     _CLIP_PATCHED = True
 
 
-from monitor import build_monitor, hbm_trace, hbm_pool_snapshot  # hbm_trace/pool: 训练前显存轨迹+池块尺寸(受 perf_monitor 控制)
+from monitor import build_monitor, PreTrainHbmTracer  # HBM 监控统一归 monitor, 受 perf_monitor 控制
 # ===== GC Diagnostic =====
 import os as _d_os, json as _d_json
 from collections import defaultdict as _d_dd
@@ -488,9 +488,10 @@ class LoggingTrainer(tf.Trainer):
                         logs["achieved_tflops"] = round(achieved, 1)
                         logs["mfu_pct"] = round(mfu, 1)
                         logs["hfu_pct"] = round(hfu, 1)
-                if hasattr(self, '_hbm') and self._hbm.enabled and self._hbm._records:
-                    snap = self._hbm._records[-1]
-                    logs["hbm_peak_gb"] = snap["max_allocated_gb"]
+                if hasattr(self, '_hbm'):
+                    peak = self._hbm.peak_gb()
+                    if peak is not None:
+                        logs["hbm_peak_gb"] = peak
         self._last_log_time = now
         self._tokens_since_last_log = 0
         # Older installed transformers: Trainer.log(logs) only; 4.56+ also accepts start_time
@@ -638,20 +639,11 @@ class LoggingTrainer(tf.Trainer):
         if ids is not None:
             self._tokens_since_last_log += int(ids.numel())
 
-        # HBM: reset peak before this step, then snapshot
-        if hasattr(self, '_hbm') and self._hbm.enabled:
-            self._hbm.reset_peak()
-            self._hbm.snapshot(f"step{self.state.global_step}_start")
+        # HBM: 步级采样 (reset_peak→起点快照 / 终点快照→池块尺寸), 封装于 HbmMonitor, 关闭则 no-op
+        gs = self.state.global_step
+        self._hbm.step_begin(gs)
         loss = super().training_step(model, inputs)
-        # HBM snapshot after compute
-        if hasattr(self, '_hbm') and self._hbm.enabled:
-            self._hbm.snapshot(f"step{self.state.global_step}_end")
-            # 池内 block 尺寸: 仅 step1 详打(确立池结构)+step2 验稳态, 其余不采
-            gs = self.state.global_step
-            if gs == 1:
-                hbm_pool_snapshot(f"step{gs}_end", detail=True)
-            elif gs == 2:
-                hbm_pool_snapshot(f"step{gs}_end", detail=False)
+        self._hbm.step_end(gs)
 
         # ponytail: flush device stream so DeepSpeed get_global_grad_norm()
         # returns the actual gradient (not 0.0) on all platforms. Without this,
@@ -1171,10 +1163,13 @@ def train():
         use_fast=False,
     )
 
+    # 训练前 HBM 轨迹 (受 perf_monitor 控制, 关闭则全程 no-op)
+    hbm = PreTrainHbmTracer()
+
     # Initialize model
-    hbm_trace("before_load_model")
+    hbm.mark("before_load_model")
     model = load_model(model_args, model_config, training_args)
-    hbm_trace("after_load_model")
+    hbm.mark("after_load_model")
 
     if training_args.deterministic:
         disable_model_dropout(model)
@@ -1200,7 +1195,7 @@ def train():
             tokenizer=tokenizer,
         )
 
-    hbm_trace("after_trainer_init")
+    hbm.mark("after_trainer_init")
 
     # ── odd/even optimizer-step CPU-stall diagnosis (env-gated, rank0-only) ──
     # 奇偶707ms 100%在optimizer-step gap (allReduce末→weight allGather), NPU空转(free)等CPU.
@@ -1290,7 +1285,7 @@ def train():
     device_synchronize()
     if dist.is_initialized() and dist.get_rank() == 0:
         print("[MEM] 训练启动前显存清理完成 (empty_cache → gc → empty_cache → sync)")
-    hbm_trace("after_mem_cleanup")
+    hbm.mark("after_mem_cleanup")
 
     # 预热默认组 HCCL communicator: overlap=false 时该 communicator 惰性初始化推迟到
     # step1（HBM 高且碎片化），此处 dummy all_gather 在 HBM 低点提前建好，避 step1 OOM。
@@ -1305,10 +1300,9 @@ def train():
         device_empty_cache()
         if dist.get_rank() == 0:
             print("[HCCL] 默认组 communicator 预热完成 (dummy all_gather)")
-    hbm_trace("after_hccl_preheat")
+    hbm.mark("after_hccl_preheat")
 
-    hbm_trace("before_train", summary=True)
-    hbm_pool_snapshot("before_train")
+    hbm.summary("before_train")
 
     # Check if resuming from checkpoint
     if list(pathlib.Path(training_args.output_dir).glob("checkpoint-*")):
