@@ -26,6 +26,31 @@ from datasets import Emu3DrivingVAVADataset
 from datasets import Emu3DrivingNuplan6VADataset
 from torch.utils.data import WeightedRandomSampler, DataLoader
 
+# ---------------------------------------------------------------------------
+# Device detection: NPU > CUDA > CPU  (override via DEVICE env var)
+# ---------------------------------------------------------------------------
+_device_override = os.environ.get("DEVICE", "auto")
+if _device_override == "npu":
+    import torch_npu  # noqa: F401
+    _device_type = "npu"
+elif _device_override == "cuda":
+    _device_type = "cuda"
+elif _device_override == "cpu":
+    _device_type = "cpu"
+else:
+    try:
+        import torch_npu  # noqa: F401
+        if hasattr(torch, "npu") and torch.npu.is_available():
+            _device_type = "npu"
+        else:
+            raise ImportError
+    except ImportError:
+        if torch.cuda.is_available():
+            _device_type = "cuda"
+        else:
+            _device_type = "cpu"
+
+
 class MemoryEfficientTrainer(tf.Trainer):
     """最简单的显存回收Trainer"""
     def evaluation_loop(self, dataloader, description, prediction_loss_only=None, ignore_keys=None, metric_key_prefix="eval"):
@@ -56,6 +81,48 @@ class LoggingTrainer(tf.Trainer):
             self.logging_thread = threading.Thread(target=self._log_writer, daemon=True)
             self.logging_thread.start()
 
+    def create_optimizer(self):
+        opt = super().create_optimizer()
+        # NpuFusedAdamW: enabled by default on NPU (verified in clean config).
+        if _device_type == "npu":
+            from torch_npu.optim import NpuFusedAdamW
+            fused_opt = NpuFusedAdamW(
+                self.model.parameters(),
+                lr=self.args.learning_rate,
+                betas=(self.args.adam_beta1, self.args.adam_beta2),
+                eps=self.args.adam_epsilon,
+                weight_decay=self.args.weight_decay,
+            )
+            print(f"[NPU] Optimizer replaced: {type(opt).__name__} -> NpuFusedAdamW")
+            return fused_opt
+        print(f"[NPU] Optimizer: {type(opt).__name__} (NpuFusedAdamW disabled, device={_device_type})")
+        return opt
+
+    # Non-model keys added by VAVA/AR datasets that Emu3MoE.forward() doesn't accept.
+    # Pop in both training_step and compute_loss so evaluation doesn't crash on them.
+    _VAVA_EXTRA_KEYS = {"pre_action", "token", "vlm_input_ids", "vlm_attention_mask", "vlm_labels", "action_input_ids"}
+
+    def _strip_non_model_keys(self, inputs: dict) -> dict:
+        """Remove dataset keys that aren't accepted by model.forward().
+
+        Mutates inputs in place and returns it for convenience.
+        """
+        inputs.pop("index", None)
+        inputs.pop("cmd", None)
+        for k in self._VAVA_EXTRA_KEYS:
+            inputs.pop(k, None)
+        return inputs
+
+    def compute_loss(self, model, inputs, return_outputs=False):
+        """Strip non-model keys before model(**inputs) — mirrors training_step.
+
+        Without this, evaluation (which calls compute_loss → model(**inputs) via
+        prediction_step) crashes with ``unexpected keyword argument 'pre_action'``
+        when the dataset adds VAVA / AR auxiliary keys.
+        """
+        self._strip_non_model_keys(inputs)
+        return super().compute_loss(model, inputs, return_outputs=return_outputs)
+
     def _log_writer(self):
         log_data = {}
         with open(self.log_filepath, 'w') as f:
@@ -80,7 +147,9 @@ class LoggingTrainer(tf.Trainer):
         # Pop the index first, since it's not a model input.
         # Handle the case where 'index' might not be present in inputs
         indices = inputs.pop("index", None)
-        
+        # Pop VAVA/AR-only keys that the model forward doesn't accept
+        self._strip_non_model_keys(inputs)
+
         loss = super().training_step(model, inputs)
 
         # Only proceed with logging if we have indices and are in training mode
@@ -198,17 +267,95 @@ def load_model(model_args, model_config, training_args):
     """
     Load model based on whether to train from scratch or fine-tune from a pre-trained model.
     """
+    # Map CLI shorthand to the HF/model implementation name — Emu3's attention
+    # classes key on "flash_attention_2", not "fa2". On NPU the verified path is
+    # "npu_fusion" (monkey-patched to npu_flash_attn_func below); on CUDA it is
+    # flash_attention_2 (falls back to sdpa if flash-attn isn't installed).
+    attn_impl = training_args.attn_type
+    if attn_impl in ("fa2", "flash_attention_2"):
+        if _device_type != "cuda":
+            # fa2 is CUDA-only; NPU uses the npu_fusion path, CPU/others use sdpa.
+            attn_impl = "sdpa"
+        else:
+            try:
+                import flash_attn  # noqa: F401
+            except ImportError:
+                attn_impl = "sdpa"
+                print("[Device] flash-attn not installed — falling back to sdpa")
+    attn_impl = {"fa2": "flash_attention_2"}.get(attn_impl, attn_impl)
+    print(f"[Device] attention implementation: {attn_impl}")
+
     if training_args.from_scratch:
         model_config.torch_dtype = torch.bfloat16 if training_args.bf16 else None
-        model_config.attn_implementation = "flash_attention_2" if training_args.attn_type == "fa2" else None
-        return Emu3MoE(config=model_config)
+        model_config.attn_implementation = attn_impl
+        model = Emu3MoE(config=model_config)
     else:
-        return Emu3MoE.from_pretrained(
-            model_args.model_name_or_path,
-            config=model_config,
-            attn_implementation="flash_attention_2" if training_args.attn_type == "fa2" else None,
-            torch_dtype=torch.bfloat16 if training_args.bf16 else None,
-        )
+        # Suppress DeepSpeed auto-init during model loading — the Trainer
+        # will wrap the model with DeepSpeed later. Without this, ZeRO-3's
+        # batch-size assertion fires before the Trainer can set the values.
+        _ds_env = os.environ.pop("DS_CONFIG", None)
+        _cf_env = os.environ.pop("CONFIG_FILE", None)
+        try:
+            _load_attn_impl = attn_impl
+            if attn_impl == "npu_fusion":
+                _load_attn_impl = "sdpa"  # load with sdpa, swap after
+            model = Emu3MoE.from_pretrained(
+                model_args.model_name_or_path,
+                config=model_config,
+                attn_implementation=_load_attn_impl,
+                torch_dtype=torch.bfloat16 if training_args.bf16 else None,
+            )
+        finally:
+            if _ds_env is not None:
+                os.environ["DS_CONFIG"] = _ds_env
+            if _cf_env is not None:
+                os.environ["CONFIG_FILE"] = _cf_env
+
+    # NPU: monkey-patch self_attn.forward with npu_flash_attn_func.
+    # Verified BSH pipeline (q/k/v stay [B,S,H,D] contiguous, no .transpose(1,2),
+    # RoPE broadcast via unsqueeze_dim=2, FA called with 3D "BSH" inputs,
+    # output [B,S,H*D] feeds o_proj directly). Removes every layout transpose
+    # in the chain — the non-contiguous BSND path pays ~5 TransposeAiCore
+    # kernels/layer-pass inside the ACL ops.
+    if _device_type == "npu" and attn_impl == "npu_fusion":
+        from emu3.mllm.npu_flash_attention import npu_flash_attn_func
+        from emu3.mllm.modeling_emu3 import apply_rotary_pos_emb
+
+        def _npu_fusion_forward_bsh(self, hidden_states, attention_mask=None, position_ids=None, past_key_value=None, output_attentions=False, use_cache=False):
+            bsz, q_len, _ = hidden_states.size()
+            # [B,S,H,D] contiguous views of the projection outputs — no transpose.
+            query_states = self.q_proj(hidden_states).view(bsz, q_len, self.num_heads, self.head_dim)
+            key_states = self.k_proj(hidden_states).view(bsz, q_len, self.num_key_value_heads, self.head_dim)
+            value_states = self.v_proj(hidden_states).view(bsz, q_len, self.num_key_value_heads, self.head_dim)
+            kv_seq_len = key_states.shape[1]  # BSHD: seq sits on dim 1
+            cos, sin = self.rotary_emb(value_states, seq_len=kv_seq_len)
+            query_states, key_states = apply_rotary_pos_emb(
+                query_states, key_states, cos.to(query_states.dtype), sin.to(query_states.dtype),
+                position_ids, unsqueeze_dim=2)
+            # Flatten back to [B,S,H*D] (zero-copy view; RoPE output of a
+            # contiguous input stays contiguous — reshape fallback is a guard).
+            query_states = query_states.view(bsz, q_len, -1) if query_states.is_contiguous() else query_states.reshape(bsz, q_len, -1)
+            key_states = key_states.view(bsz, q_len, -1) if key_states.is_contiguous() else key_states.reshape(bsz, q_len, -1)
+            value_states = value_states.reshape(bsz, q_len, -1)
+            scale = 1.0 / (self.head_dim ** 0.5)
+            attn_output = npu_flash_attn_func(
+                query_states, key_states, value_states,
+                dropout_p=self.attention_dropout if self.training else 0.0,
+                softmax_scale=scale, causal=True, head_dim=self.head_dim)
+            attn_output = attn_output.reshape(bsz, q_len, self.num_heads * self.head_dim)
+            attn_output = self.o_proj(attn_output)
+            return attn_output, None, past_key_value
+
+        import types
+        for layer in model.model.layers:
+            layer.self_attn.forward = types.MethodType(_npu_fusion_forward_bsh, layer.self_attn)
+        print("[NPU] Monkey-patched to npu_fusion attention (via npu_flash_attn_func, layout=BSH)")
+
+    # Training best-practice: disable KV cache during training (no generation,
+    # saves ~2 GiB of peak memory).
+    model.config.use_cache = False
+
+    return model
 
 def get_dataset(data_args, tokenizer):
     """
