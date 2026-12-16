@@ -2,7 +2,7 @@
 
 ## Emu3 Ascend NPU 融合优化合入 (2026-12)
 
-将 emu3 训练路径(`utils/train_moe.py`)的 Ascend NPU 融合优化合入 drivingsdk-port 分支。以 clean 实际启用的配置为准,已验证融合去开关默认开;未启用/未验证的不合入也不保留。
+将 emu3 训练路径(`utils/train_moe.py`)的 Ascend NPU 融合优化合入 drivingsdk-port 分支。
 
 ### 新增
 
