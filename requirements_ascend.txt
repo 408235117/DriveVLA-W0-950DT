@@ -1,0 +1,65 @@
+#
+# Ascend NPU environment dependencies.
+#
+# Usage:
+#   pip install -r requirements_ascend.txt
+#
+# This file is standalone — it does NOT reference requirements.txt.
+# requirements.txt is for CUDA-only environments.
+#
+
+# ─── torch_npu ────────────────────────────────────────────
+# Must match the installed CANN toolkit version.
+# CANN 9.2.0 → torch 2.11.0 → torch_npu 2.11.0.post1
+#
+# Install torch first, then torch_npu:
+#   pip install torch==2.11.0 torchvision==0.26.0 torchaudio==2.11.0 \
+#     --index-url https://download.pytorch.org/whl/cpu
+#   pip install torch_npu==2.11.0.post1
+#
+# Verify:
+#   python -c "import torch, torch_npu; print(torch.npu.is_available())"
+#   → True
+#
+
+# ─── CANN toolkit (system-level, not pip) ────────────────────────────
+# Download CANN 9.2.0 from https://www.hiascend.com/software/cann/community
+# Install per your OS, then source the env:
+#   source /usr/local/Ascend/cann-9.2.0/set_env.sh
+
+# ─── Core dependencies ─────────────────────────────────────────────
+transformers[torch]==4.44.0
+tiktoken==0.6.0
+pillow
+deepspeed==0.19.7
+accelerate==1.15.0
+numpy==1.26.4
+safetensors==0.8.0
+tokenizers==0.19.1
+einops==0.8.2
+scipy==1.13.1
+
+# ─── NPU specific ───────────────────────────────────────────────────
+triton-ascend==3.6.0
+
+# ─── Monitoring & logging ─────────────────────────────────────────
+tensorboard==2.21.0
+wandb==0.28.1
+
+# ─── Note: datasets package ───────────────────────────────────────
+# HuggingFace "datasets" (5.0.1, transitive dep of transformers[torch]) may
+# shadow the local utils/datasets.py on sys.path. The local file is kept as
+# utils/datasets.py (NOT renamed) per the drivingsdk convention; if import
+# conflicts arise, run the trainer with the repo root ahead of site-packages
+# on PYTHONPATH, or uninstall the HF datasets package.
+
+# ─── Note: msprobe ────────────────────────────────────────────────
+# train_moe.py calls msprobe.pytorch.seed_all(seed=1234, mode=True,
+# rm_dropout=True) at import time for precision-alignment / cross-platform
+# (NPU vs GPU) deterministic comparison. The import is guarded — the training
+# path still imports when msprobe is absent; the opt-in set_reproducibility() /
+# disable_model_dropout() (gated by --deterministic) provide the equivalent
+# pure-torch determinism as a fallback.
+# msprobe is provided by MindStudio Precision Toolkit (not on PyPI):
+#   pip install msprobe  (if available from internal registry)
+# or manually copy to site-packages/msprobe/

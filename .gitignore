@@ -115,3 +115,5 @@ debug_output/
 AGENTS.md
 CLAUDE.md
 .codegraph/
+# runtime symlink created by launch scripts
+train
