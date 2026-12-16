@@ -23,6 +23,11 @@ def _npu_ready(op_name):
     return hasattr(torch_npu, op_name)
 
 
+def _npu_tensor(x):
+    """True only when x is a tensor resident on the NPU."""
+    return torch.is_tensor(x) and x.device.type == "npu"
+
+
 # Fused ops are enabled by default (verified on Ascend NPU). Each helper still
 # falls back to None when the op is unavailable on the current device, so callers
 # keep their original PyTorch path as the fallback.
@@ -36,7 +41,7 @@ _HAS_ROTARY = _npu_ready("npu_rotary_mul")
 
 
 def fused_rms_norm(x, weight, eps):
-    if not (_ENABLE_RMSNORM and _HAS_RMSNORM):
+    if not (_ENABLE_RMSNORM and _HAS_RMSNORM and _npu_tensor(x)):
         return None
     if x.dtype != weight.dtype:
         x = x.to(weight.dtype)
@@ -44,13 +49,13 @@ def fused_rms_norm(x, weight, eps):
 
 
 def fused_swiglu(gate, up):
-    if not (_ENABLE_SWIGLU and _HAS_SWIGLU):
+    if not (_ENABLE_SWIGLU and _HAS_SWIGLU and _npu_tensor(gate)):
         return None
     return torch_npu.npu_swiglu(torch.cat([gate, up], dim=-1), dim=-1)
 
 
 def fused_rotary_mul(x, cos, sin):
-    if not (_ENABLE_ROPE and _HAS_ROTARY):
+    if not (_ENABLE_ROPE and _HAS_ROTARY and _npu_tensor(x)):
         return None
     return torch_npu.npu_rotary_mul(x, cos, sin)
 
@@ -86,7 +91,8 @@ def fused_add_rms_norm(x, residual, weight, eps):
     """
     try:
         import torch_npu
-        if not _npu_ready("npu_add_rms_norm_v2_functional") or \
+        if not _npu_tensor(x) or \
+           not _npu_ready("npu_add_rms_norm_v2_functional") or \
            not hasattr(torch.ops.npu, "npu_rms_norm_backward"):
             return None
         return _FusedAddRMSNorm.apply(x, residual, weight, eps)
