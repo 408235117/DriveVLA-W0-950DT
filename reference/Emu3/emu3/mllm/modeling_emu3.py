@@ -669,18 +669,6 @@ class Emu3MLP(nn.Module):
         self.down_proj = nn.Linear(self.intermediate_size, self.hidden_size, bias=False)
         self.act_fn = ACT2FN[config.hidden_act]
 
-    def _mfu_extra_flops(self, inputs):
-        """Forward FLOPs of the candidate-1 fused gate/up MatMul, for the FlopsCounter.
-        Candidate-1 does F.linear(x, cat([W_gate,W_up])) directly, bypassing the
-        gate_proj/up_proj nn.Linear modules, so the counter's Linear hook misses them.
-        Returns 2*rows*H*(2I) == gate_proj(2*rows*H*I) + up_proj(2*rows*H*I). Returns
-        0 when candidate-1 is off (the gate_proj/up_proj Linear hooks then count them).
-        """
-        if not _FUSED_GATEUP:
-            return 0
-        rows = inputs[0].numel() // self.hidden_size
-        return 2.0 * rows * self.hidden_size * (2 * self.intermediate_size)
-
     def forward(self, x):
         if self.config.pretraining_tp > 1:
             slice = self.intermediate_size // self.config.pretraining_tp
@@ -1202,20 +1190,6 @@ class Emu3SdpaAttention(Emu3Attention):
 
 class Emu3NpuFusionAttention(Emu3Attention):
     """NPU-native FlashAttention via npu_flash_attn_func (npu_fusion_attention with causal mask + GQA + dtype fix)"""
-    def _mfu_extra_flops(self, inputs):
-        """Forward FLOPs of the fused-QKV MatMul, for the FlopsCounter.
-        Fused-QKV does F.linear(x, cat([Wq,Wk,Wv])) directly, bypassing the
-        q_proj/k_proj/v_proj nn.Linear modules, so the counter's Linear hook
-        misses them. Returns 2*rows*H*(Hq+2*Hkv) == q+k+v proj sum. Returns 0
-        when fused-QKV is off (the q_proj/k_proj/v_proj Linear hooks then count
-        them). Same pattern as Emu3MLP._mfu_extra_flops (candidate-1)."""
-        if not _FUSED_QKV:
-            return 0
-        hs = self.hidden_size
-        rows = inputs[0].numel() // hs
-        out_dim = self.num_heads * self.head_dim + 2 * self.num_key_value_heads * self.head_dim
-        return 2.0 * rows * hs * out_dim
-
     def forward(self, hidden_states, attention_mask=None, position_ids=None, past_key_value=None, output_attentions=False, use_cache=False):
         bsz, q_len, _ = hidden_states.size()
         if _FUSED_QKV:
