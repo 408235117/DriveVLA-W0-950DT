@@ -75,18 +75,34 @@ def device_manual_seed_all(seed: int):
         torch.cuda.manual_seed_all(seed)
 
 
+def device_synchronize():
+    """Device-agnostic synchronize (replaces torch.cuda.synchronize)."""
+    if _device_type == "npu":
+        torch.npu.synchronize()
+    elif _device_type == "cuda":
+        torch.cuda.synchronize()
+
+
+def device_empty_cache():
+    """Device-agnostic empty_cache (replaces torch.cuda.empty_cache)."""
+    if _device_type == "npu":
+        torch.npu.empty_cache()
+    elif _device_type == "cuda":
+        torch.cuda.empty_cache()
+
+
 class MemoryEfficientTrainer(tf.Trainer):
     """最简单的显存回收Trainer"""
     def evaluation_loop(self, dataloader, description, prediction_loss_only=None, ignore_keys=None, metric_key_prefix="eval"):
         # 评估前清理显存
-        torch.cuda.empty_cache()
+        device_empty_cache()
         gc.collect()
-        
+
         # 执行评估
         result = super().evaluation_loop(dataloader, description, prediction_loss_only, ignore_keys, metric_key_prefix)
-        
+
         # 评估后清理显存
-        torch.cuda.empty_cache()
+        device_empty_cache()
         gc.collect()
         
         return result
@@ -581,7 +597,7 @@ def train():
 
     # Save model and training state
     trainer.save_state()
-    torch.cuda.synchronize()
+    device_synchronize()
     trainer.save_model(training_args.output_dir)
 
 if __name__ == "__main__":
