@@ -9,7 +9,6 @@ Flags (set before the process starts):
     EMU3_NPU_ROPE=1      -> torch_npu.npu_rotary_mul
 """
 
-import os
 import torch
 
 try:
@@ -85,21 +84,11 @@ def fused_add_rms_norm(x, residual, weight, eps):
     Numerics verified against the standard RMSNorm backward (dw rel 0.0%,
     dx_back rel 0.2%).
     """
-    # Enabled by default (verified on Ascend NPU). Debug via EMU3_DEBUG_ADD_RMSNORM.
-    _add_rms_on = True
-    if not _add_rms_on:
-        return None
-    _dbg = (os.getenv("EMU3_DEBUG_ADD_RMSNORM") or os.getenv("EMU3_DEBUG_ADD_RMNORM"))
     try:
         import torch_npu
         if not _npu_ready("npu_add_rms_norm_v2_functional") or \
            not hasattr(torch.ops.npu, "npu_rms_norm_backward"):
-            # No backward op available — fall back to caller's PyTorch path
-            if _dbg:
-                print(f"[NPU][DBG] fused_add_rms_norm FALLBACK (op not ready)")
             return None
-        if _dbg:
-            print(f"[NPU][DBG] fused_add_rms_norm APPLY (x={tuple(x.shape)} res={tuple(residual.shape)})")
         return _FusedAddRMSNorm.apply(x, residual, weight, eps)
     except Exception as e:
         print(f"[NPU] fused_add_rms_norm failed: {e}")
