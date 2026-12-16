@@ -201,8 +201,51 @@ Here is a comparison with state-of-the-art methods on the NAVSIM test set, as pr
 | AutoVLA† | NeurIPS'25 | 3x Cam | 99.1 | 97.1 | 97.1 | 100.0 | 87.6 | 92.1 |
 | **DriveVLA-W0†** | **Ours** | **1x Cam** | **99.3** | **97.4** | **97.0** | **99.9** | **88.3** | **93.0** |
 
-# ⭐ Star 
+# ⭐ Star
 If you find our work useful for your research, please consider giving this repository a star ⭐.
+
+## 🚀 Emu3 训练 (Ascend NPU 部署指导)
+
+Emu3 MoE 训练入口 `utils/train_moe.py` 已从 emu3 clean 分支移植 Ascend NPU 融合优化。以下为部署要点。
+
+### 融合算子(默认开启,无需配置)
+以下融合算子已默认启用(对应 clean 实际启用的配置,环境变量开关已移除):
+
+| 融合项 | 文件 | 说明 |
+|---|---|---|
+| RMSNorm / SwiGLU / RoPE 融合 | `reference/Emu3/emu3/mllm/npu_fused_ops.py` | `torch_npu` 原生融合算子,设备不支持时自动 fallback |
+| Add+RMSNorm 融合 | `reference/Emu3/emu3/mllm/npu_fused_ops.py` | `npu_add_rms_norm_v2_functional` + 自定义 backward |
+| Flash Attention (BSH 布局) | `reference/Emu3/emu3/mllm/npu_flash_attention.py` | monkey-patch self_attn.forward,无 layout transpose |
+| NpuFusedAdamW 优化器 | `utils/train_moe.py:create_optimizer` | NPU 上自动替换 |
+| 分块交叉熵 | `reference/Emu3/emu3/mllm/fused_chunked_ce.py` | 1-pass logsumexp + Liger backward,chunk_size=8192 |
+| Fused GateUp | `reference/Emu3/emu3/mllm/modeling_emu3.py` | 默认开启 |
+
+融合算子在 NPU 不可用时会自动 fallback 到 PyTorch 原生路径,无需手动干预。
+
+### DeepSpeed 配置
+ZeRO-2 不 offload 优化器状态的配置见 `scripts/sft/zero2_noffload.json`(与 `zero2.json`/`zero2_offload.json` 并存,按需选用):
+
+```bash
+# 启动训练时指定 zero2_noffload.json
+deepspeed --deepspeed_config scripts/sft/zero2_noffload.json utils/train_moe.py ...
+```
+
+### CPU 亲和性
+启动脚本中设置 `CPU_AFFINITY_CONF=1` 启用 CPU 亲和性绑定。若训练环境默认配置与此不一致导致性能异常,可在启动脚本中关闭该选项(`CPU_AFFINITY_CONF=0`)再验证。
+
+### 未启用项(已移除)
+以下在 clean 分支中实际未启用的配置(默认关闭、未验证)已从代码中移除,不再保留:
+- `EMU3_CE_ONLINE`(online 融合 CE 重写)
+- `torch.compile`(NPU 后端,计算占比高未真正使能)
+- `EMU3_NPU_TENSOR_INDEX`(allow_internal_format)
+- `EMU3_FUSED_QKV`、`EMU3_FUSED_RESIDUAL_CHAIN`
+
+### 依赖安装
+NPU 环境依赖见 `requirements_ascend.txt`(独立于 `requirements.txt`,后者面向 CUDA):
+
+```bash
+pip install -r requirements_ascend.txt
+```
 
 # 📜 Citation
 If you find this work useful for your research, please consider citing our paper:
