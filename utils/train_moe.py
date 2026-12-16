@@ -1,7 +1,10 @@
 import os
 import os.path as osp
+import random
+import numpy as np
 import torch
 import gc
+import hashlib
 from dataclasses import dataclass, field
 from typing import Optional, List
 import pathlib
@@ -13,6 +16,19 @@ import torch.distributed as dist
 from datetime import datetime
 import threading
 from queue import Queue
+
+# ---------------------------------------------------------------------------
+# Precision-alignment seeding (msprobe). Runs at import time, matching clean.
+# msprobe (MindStudio Precision Toolkit) is an external, non-pip tool; guard so
+# the training path still imports in environments without it. When msprobe is
+# absent, the opt-in set_reproducibility() / disable_model_dropout() (gated by
+# --deterministic) provide the equivalent pure-torch determinism.
+# ---------------------------------------------------------------------------
+try:
+    from msprobe.pytorch import seed_all
+    seed_all(seed=1234, mode=True, rm_dropout=True)
+except ImportError:
+    pass
 # 获取当前脚本的目录
 current_dir = os.path.dirname(os.path.abspath(__file__))
 # 获取父目录(即包含train和reference的目录)
@@ -51,6 +67,14 @@ else:
             _device_type = "cpu"
 
 
+def device_manual_seed_all(seed: int):
+    """Seed the device RNG(s) — pure-torch mirror of msprobe's device seeding."""
+    if _device_type == "npu":
+        torch.npu.manual_seed_all(seed)
+    elif _device_type == "cuda":
+        torch.cuda.manual_seed_all(seed)
+
+
 class MemoryEfficientTrainer(tf.Trainer):
     """最简单的显存回收Trainer"""
     def evaluation_loop(self, dataloader, description, prediction_loss_only=None, ignore_keys=None, metric_key_prefix="eval"):
@@ -76,10 +100,22 @@ class LoggingTrainer(tf.Trainer):
             timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
             log_filename = f"sample_log_consolidated_{timestamp}.json"
             self.log_filepath = osp.join(self.args.output_dir, log_filename)
-            
+
             self.log_queue = Queue()
             self.logging_thread = threading.Thread(target=self._log_writer, daemon=True)
             self.logging_thread.start()
+
+        # Data hash logging for cross-platform (NPU vs GPU) data-order verification
+        # (opt-in via --log_data_hash). All ranks record.
+        self._hash_logfile = None
+        if getattr(self.args, 'log_data_hash', False):
+            rank = dist.get_rank() if dist.is_initialized() else 0
+            hash_dir = os.path.join(self.args.output_dir, 'data_hashes')
+            os.makedirs(hash_dir, exist_ok=True)
+            hash_path = os.path.join(hash_dir, f'rank{rank}.jsonl')
+            self._hash_logfile = open(hash_path, 'w')
+            if self.state.is_world_process_zero:
+                print(f'[DataHash] Logging batch hashes to {hash_path}')
 
     def create_optimizer(self):
         opt = super().create_optimizer()
@@ -144,6 +180,14 @@ class LoggingTrainer(tf.Trainer):
                 f.flush() # Ensure data is written to disk
 
     def training_step(self, model: torch.nn.Module, inputs: dict) -> torch.Tensor:
+        # Data hash logging -- compute BEFORE forward (the model can mutate inputs)
+        if self._hash_logfile is not None:
+            step = self.state.global_step
+            batch_hash = compute_batch_hash(inputs)
+            record = {'step': step, 'hash': batch_hash}
+            self._hash_logfile.write(json.dumps(record) + '\n')
+            self._hash_logfile.flush()  # survive crashes
+
         # Pop the index first, since it's not a model input.
         # Handle the case where 'index' might not be present in inputs
         indices = inputs.pop("index", None)
@@ -262,6 +306,8 @@ class TrainingArguments(tf.TrainingArguments):
     eval_accumulation_steps: Optional[int] = field(default=1)
     save_on_each_node: bool = field(default=False)  # 只在主节点保存
     save_only_model: bool = field(default=False)
+    deterministic: bool = field(default=False)  # enable strict reproducibility for NPU vs GPU debugging
+    log_data_hash: bool = field(default=False)  # log SHA256 hash per batch for cross-platform data verification
 
 def load_model(model_args, model_config, training_args):
     """
@@ -390,6 +436,75 @@ def update_configs(model_config, args, fields):
     for f in fields:
         cross_update(model_config, args, f)
 
+
+def set_reproducibility(seed: int, deterministic: bool = True):
+    """Strict reproducibility setup for cross-platform (NPU vs GPU) comparison.
+
+    Mirrors the msprobe.pytorch.seed_all() approach — see
+    https://gitcode.com/Ascend/msprobe/blob/master/docs/zh/best_practices/train_debug_guide.md
+    """
+    # Python-level hash seed — must be set BEFORE any dict/set operations
+    os.environ.setdefault("PYTHONHASHSEED", str(seed))
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    device_manual_seed_all(seed)
+
+    if deterministic:
+        torch.use_deterministic_algorithms(True, warn_only=True)
+        if _device_type == "cuda":
+            torch.backends.cudnn.deterministic = True
+            torch.backends.cudnn.benchmark = False
+            torch.backends.cuda.matmul.allow_tf32 = False
+            os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+            # NCCL deterministic communication (GPU)
+            os.environ.setdefault("NCCL_DETERMINISTIC", "TRUE")
+            os.environ.setdefault("NCCL_CROSS_NIC", "1")
+        # HCCL (NPU) deterministic communication
+        os.environ.setdefault("HCCL_DETERMINISTIC", "TRUE")
+        # NPU non-saturation mode: ensure overflow → Inf/NaN (matches GPU default)
+        os.environ.setdefault("INF_NAN_MODE_ENABLE", "1")
+
+    return seed  # useful for callers to chain
+
+
+def disable_model_dropout(model: torch.nn.Module) -> None:
+    """Disable all dropout layers in the model for deterministic precision comparison.
+
+    Walks the module tree and sets p=0 on every Dropout/DropoutNd instance.
+    Mirrors msprobe.pytorch.seed_all(rm_dropout=True) behavior.
+    """
+    for name, module in model.named_modules():
+        if isinstance(module, torch.nn.modules.dropout._DropoutNd):
+            module.p = 0.0
+            print(f"[Reproducibility] Dropout disabled: {name}")
+
+
+def compute_batch_hash(inputs):
+    """Compute a deterministic SHA256 hash of a batch for cross-platform comparison.
+
+    Each tensor is converted float32 -> CPU numpy -> tobytes() for bit-identical
+    hashing across NPU and GPU platforms.
+    """
+    h = hashlib.sha256()
+    for key in sorted(inputs.keys()):
+        val = inputs[key]
+        h.update(key.encode())
+        if isinstance(val, torch.Tensor):
+            h.update(val.detach().float().cpu().numpy().tobytes())
+        elif val is None:
+            h.update(b"<NONE>")
+        elif isinstance(val, (list, tuple)):
+            for v in val:
+                if isinstance(v, torch.Tensor):
+                    h.update(v.detach().float().cpu().numpy().tobytes())
+                else:
+                    h.update(str(v).encode())
+        else:
+            h.update(str(val).encode())
+    return h.hexdigest()
+
+
 def train():
     """
     Main function to train the model.
@@ -397,7 +512,15 @@ def train():
     # Parse arguments
     parser = tf.HfArgumentParser((ModelArguments, DataArguments, TrainingArguments))
     model_args, data_args, training_args = parser.parse_args_into_dataclasses()
-    
+
+    print(f"[Device] detected: {_device_type}")
+
+    # Strict reproducibility for cross-platform (NPU vs GPU) comparison (opt-in
+    # via --deterministic). Mirrors msprobe.pytorch.seed_all() determinism.
+    if training_args.deterministic:
+        set_reproducibility(training_args.seed, deterministic=True)
+        print(f"[Reproducibility] enabled (seed={training_args.seed})")
+
     # Handle resolution parameter conversion from string to tuple
     if isinstance(data_args.resolution, str):
         print(f"Converting resolution from string '{data_args.resolution}' to tuple")
@@ -422,6 +545,11 @@ def train():
     # Initialize model
     model = load_model(model_args, model_config, training_args)
 
+    # Disable dropout for deterministic precision comparison (opt-in via
+    # --deterministic). Mirrors msprobe.pytorch.seed_all(rm_dropout=True).
+    if training_args.deterministic:
+        disable_model_dropout(model)
+
     # Initialize dataset
     train_dataset, eval_dataset = get_dataset_split(data_args, tokenizer)
     # train_dataset = get_dataset(data_args, tokenizer)
@@ -434,8 +562,9 @@ def train():
             tokenizer=tokenizer,
         )
     else:
-        # Setup Trainer
-        trainer = tf.Trainer(
+        # Setup Trainer — LoggingTrainer (matches clean): handles VAVA non-model
+        # key stripping, per-step index logging, and opt-in data-hash logging.
+        trainer = LoggingTrainer(
             model=model,
             args=training_args,
             train_dataset=train_dataset,

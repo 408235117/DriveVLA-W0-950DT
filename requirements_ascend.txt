@@ -47,14 +47,19 @@ tensorboard==2.21.0
 wandb==0.28.1
 
 # ─── Note: datasets package ───────────────────────────────────────
-# HuggingFace datasets (5.0.1) is installed as a transitive dependency
-# of transformers[torch]. It conflicts with the local utils/datasets.py
-# filename, so the local file is renamed to utils/drivevla_datasets.py.
-# Do NOT rename it back to datasets.py.
+# HuggingFace "datasets" (5.0.1, transitive dep of transformers[torch]) may
+# shadow the local utils/datasets.py on sys.path. The local file is kept as
+# utils/datasets.py (NOT renamed) per the drivingsdk convention; if import
+# conflicts arise, run the trainer with the repo root ahead of site-packages
+# on PYTHONPATH, or uninstall the HF datasets package.
 
-# ─── Note: msprobe ───────────────────────────────────────────
-# msprobe is not available via pip. It is provided by MindStudio Precision
-# Toolkit and must be installed separately:
+# ─── Note: msprobe ────────────────────────────────────────────────
+# train_moe.py calls msprobe.pytorch.seed_all(seed=1234, mode=True,
+# rm_dropout=True) at import time for precision-alignment / cross-platform
+# (NPU vs GPU) deterministic comparison. The import is guarded — the training
+# path still imports when msprobe is absent; the opt-in set_reproducibility() /
+# disable_model_dropout() (gated by --deterministic) provide the equivalent
+# pure-torch determinism as a fallback.
+# msprobe is provided by MindStudio Precision Toolkit (not on PyPI):
 #   pip install msprobe  (if available from internal registry)
 # or manually copy to site-packages/msprobe/
-# train_moe.py imports msprobe.pytorch.seed_all at line 1.

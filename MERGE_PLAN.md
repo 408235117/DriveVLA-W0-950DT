@@ -76,7 +76,9 @@ drivingsdk `train_moe.py`(312 行)保留 emu3 训练路径(`from datasets import
 | ②attn monkey-patch | `load_model` attn 段(BSH) | `EMU3_ATTN_BSH`→固定 BSH | 替换 drivingsdk `load_model` |
 | ③VAVA key 剥离 | `_VAVA_EXTRA_KEYS`+`_strip_non_model_keys`+`compute_loss`(精简)+`training_step` 一行 | 无开关 | LoggingTrainer 新增 |
 
-**不挑(B 类,剔除)**: `msprobe seed_all`(L1-2)、`monitor`/`build_monitor`、`_DT`/`_DP`/`_DQ`/GC_DIAG、`NpuProfilerCallback`、`__init__` 的 `_flops`/`_hash_logfile`/`_submodule_logfile`/`DETERMINISTIC_DATA`、`log()` 的 MFU/HFU/HBM、`_get_train_sampler`、`get_train_dataloader` 的 `DRIVEVLA_DET_FIXED_RANGE`、`training_step` 的 `_DP()`/`_hbm`/`DRIVEVLA_SKIP_INDICES_GATHER`、`compute_loss` 的 `_DP()`/`_flops`/`DRIVEVLA_FLOP_CALIBRATE`、`set_reproducibility`/`disable_model_dropout`/`compute_batch_hash`、grad_clip hook、torch.compile、TensorIndex。
+**不挑(B 类性能/监控,剔除)**: `monitor`/`build_monitor`、`_DT`/`_DP`/`_DQ`/GC_DIAG、`NpuProfilerCallback`、`__init__` 的 `_flops`/`_submodule_logfile`/`log_submodule_time`、`log()` 的 MFU/HFU/HBM、`_get_train_sampler`、`get_train_dataloader` 的 `DRIVEVLA_DET_FIXED_RANGE`、`training_step` 的 `_DP()`/`_hbm`/`DRIVEVLA_SKIP_INDICES_GATHER`、`compute_loss` 的 `_DP()`/`_flops`/`DRIVEVLA_FLOP_CALIBRATE`、grad_clip hook、torch.compile、TensorIndex。
+
+**保留(精度对齐/确定性,非性能采集)**: `msprobe.pytorch.seed_all`(顶层 guarded)、`device_manual_seed_all`、`set_reproducibility`、`disable_model_dropout`、`compute_batch_hash`、`--deterministic`/`--log_data_hash` 字段及调用、`_hash_logfile` setup。这些用于 NPU vs GPU 跨平台精度对比,与性能采集无关;clean 里 `seed_all` 无条件执行(set_reproducibility/disable_model_dropout/compute_batch_hash 由 `--deterministic`/`--log_data_hash` opt-in)。
 
 **保持**: `from datasets import`(不改名,`datasets.py` 不改名);import 保持 drivingsdk 现状。
 
@@ -167,7 +169,8 @@ drivingsdk `train_moe.py`(312 行)保留 emu3 训练路径(`from datasets import
 | 类 | 内容 |
 |---|---|
 | B 监控/profiling | `utils/monitor.py`、`utils/npu_metrics_callback.py`、`NpuProfilerCallback`、`build_monitor`/MFU/HFU/HBM、`NpuMetricsCallback` |
-| B 诊断 | GC_DIAG(`_DT`/`_DP`/`_DQ`)、`DRIVEVLA_SKIP_INDICES_GATHER`、`DRIVEVLA_FLOP_CALIBRATE`、grad_clip hook、`set_reproducibility`/`disable_model_dropout`/`compute_batch_hash`、`DRIVEVLA_DET_FIXED_RANGE` 确定性数据、msprobe seed_all |
+| B 诊断(性能/监控) | GC_DIAG(`_DT`/`_DP`/`_DQ`)、`DRIVEVLA_SKIP_INDICES_GATHER`、`DRIVEVLA_FLOP_CALIBRATE`、grad_clip hook、`log_submodule_time`/`_submodule_logfile`、`DRIVEVLA_DET_FIXED_RANGE` 确定性数据、torch.compile、TensorIndex |
+| **保留(精度对齐/确定性)** | `msprobe seed_all`、`set_reproducibility`、`disable_model_dropout`、`compute_batch_hash`、`device_manual_seed_all`、`--deterministic`/`--log_data_hash` |
 | C 多机/部署 | `multi-node/`、`scripts/scripts_train/start_multi_node.sh`、`train_base_ar_nogc.sh`、`MFU_HFU*.md` |
 | 未启用 | `EMU3_CE_ONLINE`(online CE)、`EMU3_NPU_TENSOR_INDEX`、`EMU3_TORCH_COMPILE`、`EMU3_FUSED_QKV`、`EMU3_FUSED_RESIDUAL_CHAIN` |
 | 共享 | `train_qwen_vla.py`(完全以 drivingsdk 为准,不取 emu3 改动) |
