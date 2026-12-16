@@ -246,7 +246,7 @@ class WeightedSamplerTrainer(Trainer):
     def get_train_dataloader(self):
         # 从 train_dataset 中获取 sample_weights
         sample_weights = torch.tensor(
-            self.train_dataset.sample_weights, dtype=torch.double
+            self.train_dataset.sample_weights, dtype=torch.float32
         )
         # 用 sample_weights 构建 WeightedRandomSampler
         sampler = WeightedRandomSampler(
@@ -588,6 +588,29 @@ def train():
             tokenizer=tokenizer,
         )
 
+    # 训练前显存碎片整理: init 阶段留下的碎片化缓存会让首步 kernel launch
+    # (如 GatherElements) 偶发 OOM (errno 361001)。empty_cache+gc 归还显存留余量。
+    device_synchronize()
+    device_empty_cache()
+    gc.collect()
+    device_empty_cache()
+    device_synchronize()
+    if dist.is_initialized() and dist.get_rank() == 0:
+        print("[MEM] 训练启动前显存清理完成 (empty_cache → gc → empty_cache → sync)")
+
+    # 预热默认组 HCCL communicator: overlap=false 时该 communicator 惰性初始化推迟到
+    # step1（HBM 高且碎片化），此处 dummy all_gather 在 HBM 低点提前建好，避 step1 OOM。
+    # DRIVEVLA_HCCL_PREHEAT=0 可关。
+    if os.environ.get('DRIVEVLA_HCCL_PREHEAT', '1') != '0' and dist.is_initialized():
+        _dev = training_args.device
+        _warm = torch.zeros(1, device=_dev)
+        _out = [torch.zeros(1, device=_dev) for _ in range(dist.get_world_size())]
+        dist.all_gather(_out, _warm)
+        dist.barrier()
+        del _warm, _out
+        device_empty_cache()
+        if dist.get_rank() == 0:
+            print("[HCCL] 默认组 communicator 预热完成 (dummy all_gather)")
 
     # Check if resuming from checkpoint
     if list(pathlib.Path(training_args.output_dir).glob("checkpoint-*")):
