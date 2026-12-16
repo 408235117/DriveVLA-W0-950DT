@@ -159,6 +159,45 @@ bash inference/vla/eval_navsim_metric_from_json.sh
 ### Training
 For training, please refer to [Training.md](https://github.com/BraveGroup/DriveVLA-W0/blob/main/Training.md).
 
+## Emu3 训练 (Ascend NPU)
+
+Emu3 MoE 训练入口 `utils/train_moe.py` 支持 Ascend NPU 融合优化。以下为部署要点。
+
+### 融合算子
+NPU 上启用的融合算子(设备不支持时自动 fallback 到 PyTorch 原生路径,无需手动干预):
+
+| 融合项 | 文件 | 说明 |
+|---|---|---|
+| RMSNorm / SwiGLU / RoPE 融合 | `reference/Emu3/emu3/mllm/npu_fused_ops.py` | `torch_npu` 原生融合算子 |
+| Add+RMSNorm 融合 | `reference/Emu3/emu3/mllm/npu_fused_ops.py` | `npu_add_rms_norm_v2_functional` + 自定义 backward |
+| Flash Attention (BSH 布局) | `reference/Emu3/emu3/mllm/npu_flash_attention.py` | monkey-patch self_attn.forward,无 layout transpose |
+| NpuFusedAdamW 优化器 | `utils/train_moe.py:create_optimizer` | NPU 上自动替换 |
+| 分块交叉熵 | `reference/Emu3/emu3/mllm/fused_chunked_ce.py` | 1-pass logsumexp + Liger backward,chunk_size=8192 |
+| Fused GateUp | `reference/Emu3/emu3/mllm/modeling_emu3.py` | 单 MatMul + npu_swiglu |
+
+### DeepSpeed 配置
+ZeRO-2 不 offload 优化器状态的配置见 `scripts/sft/zero2_noffload.json`(与 `zero2.json`/`zero2_offload.json` 并存,按需选用):
+
+```bash
+# 启动训练时指定 zero2_noffload.json
+deepspeed --deepspeed_config scripts/sft/zero2_noffload.json utils/train_moe.py ...
+```
+
+### 精度对齐 / 确定性(可选)
+用于 NPU 与 GPU 跨平台精度对比:
+- `train_moe.py` 在 import 时调用 `msprobe.pytorch.seed_all(seed=1234, mode=True, rm_dropout=True)` 做精度播种(msprobe 缺失时自动跳过)。
+- `--deterministic`:启用严格可复现性,并在模型加载后关闭所有 dropout。
+- `--log_data_hash`:每 step 记录 batch 的 SHA256,用于跨平台数据一致性校验。
+
+msprobe 由 MindStudio 精度工具包提供(非 PyPI),安装见 `requirements_ascend.txt` 说明。
+
+### 依赖安装
+NPU 环境依赖见 `requirements_ascend.txt`(CUDA 环境用 `requirements.txt`):
+
+```bash
+pip install -r requirements_ascend.txt
+```
+
 ## ⚙️ Configuration Overview
 
 ### Configuration Files
@@ -203,46 +242,6 @@ Here is a comparison with state-of-the-art methods on the NAVSIM test set, as pr
 
 # ⭐ Star
 If you find our work useful for your research, please consider giving this repository a star ⭐.
-
-## 🚀 Emu3 训练 (Ascend NPU 部署指导)
-
-Emu3 MoE 训练入口 `utils/train_moe.py` 支持 Ascend NPU 融合优化。以下为部署要点。
-
-### 融合算子
-NPU 上启用的融合算子(设备不支持时自动 fallback 到 PyTorch 原生路径,无需手动干预):
-
-| 融合项 | 文件 | 说明 |
-|---|---|---|
-| RMSNorm / SwiGLU / RoPE 融合 | `reference/Emu3/emu3/mllm/npu_fused_ops.py` | `torch_npu` 原生融合算子 |
-| Add+RMSNorm 融合 | `reference/Emu3/emu3/mllm/npu_fused_ops.py` | `npu_add_rms_norm_v2_functional` + 自定义 backward |
-| Flash Attention (BSH 布局) | `reference/Emu3/emu3/mllm/npu_flash_attention.py` | monkey-patch self_attn.forward,无 layout transpose |
-| NpuFusedAdamW 优化器 | `utils/train_moe.py:create_optimizer` | NPU 上自动替换 |
-| 分块交叉熵 | `reference/Emu3/emu3/mllm/fused_chunked_ce.py` | 1-pass logsumexp + Liger backward,chunk_size=8192 |
-| Fused GateUp | `reference/Emu3/emu3/mllm/modeling_emu3.py` | 单 MatMul + npu_swiglu |
-
-### DeepSpeed 配置
-ZeRO-2 不 offload 优化器状态的配置见 `scripts/sft/zero2_noffload.json`(与 `zero2.json`/`zero2_offload.json` 并存,按需选用):
-
-```bash
-# 启动训练时指定 zero2_noffload.json
-deepspeed --deepspeed_config scripts/sft/zero2_noffload.json utils/train_moe.py ...
-```
-
-### 精度对齐 / 确定性(可选)
-用于 NPU 与 GPU 跨平台精度对比:
-- `train_moe.py` 在 import 时调用 `msprobe.pytorch.seed_all(seed=1234, mode=True, rm_dropout=True)` 做精度播种(msprobe 缺失时自动跳过)。
-- `--deterministic`:启用严格可复现性,并在模型加载后关闭所有 dropout。
-- `--log_data_hash`:每 step 记录 batch 的 SHA256,用于跨平台数据一致性校验。
-
-msprobe 由 MindStudio 精度工具包提供(非 PyPI),安装见 `requirements_ascend.txt` 说明。
-
-### 依赖安装
-NPU 环境依赖见 `requirements_ascend.txt`(CUDA 环境用 `requirements.txt`):
-
-```bash
-pip install -r requirements_ascend.txt
-```
-
 
 # 📜 Citation
 If you find this work useful for your research, please consider citing our paper:
