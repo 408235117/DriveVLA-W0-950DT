@@ -117,8 +117,3 @@ CLAUDE.md
 .codegraph/
 # runtime symlink created by launch scripts
 train
-
-# temporary local test scripts (not tracked)
-reference/Emu3/tests/test_npu_fused_ops.py
-reference/Emu3/tests/test_script_config.sh
-reference/Emu3/tests/test_skip_gather.py
