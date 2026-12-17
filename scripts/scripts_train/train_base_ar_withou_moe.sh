@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 
 NGPUS=${NGPUS:-8}
-DEVICE=${DEVICE:-auto}
-ATTN_TYPE=${ATTN_TYPE:-auto}
+DEVICE=${DEVICE:-npu}
+ATTN_TYPE=${ATTN_TYPE:-npu_fusion}
 
 # ==================== 分布式 / 多机参数 ====================
 # 单机: 直接使用默认值即可。
@@ -52,17 +52,6 @@ export HCCL_SOCKET_IFNAME=${HCCL_SOCKET_IFNAME:-${HCCL_IFNAME}}
 export HCCL_CONNECT_TIMEOUT=${HCCL_CONNECT_TIMEOUT:-7200}
 export HCCL_EXEC_TIMEOUT=${HCCL_EXEC_TIMEOUT:-7200}
 
-# auto → npu_fusion on NPU, fa2 on CUDA; fa2 on NPU 报错 (不做静默 fallback)
-if [ "$ATTN_TYPE" = "auto" ]; then
-  case "$DEVICE" in
-    npu)  ATTN_TYPE="npu_fusion" ;;
-    cuda) ATTN_TYPE="fa2" ;;
-    *)    ATTN_TYPE="auto" ;;
-  esac
-elif [ "$DEVICE" = "npu" ] && [ "$ATTN_TYPE" = "fa2" ]; then
-  echo "ERROR: attn_type fa2 is CUDA-only. On NPU use npu_fusion or sdpa."
-  exit 1
-fi
 export DEVICE
 export ATTN_TYPE
 
