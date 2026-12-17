@@ -212,13 +212,17 @@ class LoggingTrainer(tf.Trainer):
 
         loss = super().training_step(model, inputs)
 
-        # Only proceed with logging if we have indices and are in training mode
-        if indices is not None and self.is_in_train:
-            if dist.is_initialized():
+        # Only proceed with logging if we have indices and are in training mode.
+        # DRIVEVLA_SKIP_INDICES_GATHER=1: 跳过跨 rank all_gather_object(indices),
+        # 仅 rank0 用本地 indices (该 host 侧 object gather 每步触发, 可放大 AR 跨 rank 不均衡)。
+        # 仅在 logging_steps 边界触发, 并在 skip_inference 时跳过。
+        _skip_gather = os.environ.get('DRIVEVLA_SKIP_INDICES_GATHER', '0') == '1'
+        if indices is not None and self.is_in_train and self.state.global_step % self.args.logging_steps == 0 and not getattr(self.args, "skip_inference", False):
+            if dist.is_initialized() and not _skip_gather:
                 # 🔥 CRITICAL: ALL processes must participate in this collective operation
                 gathered_indices_list = [None] * dist.get_world_size()
                 dist.all_gather_object(gathered_indices_list, indices.cpu().tolist())
-                
+
                 # Only the main process will log the consolidated data
                 if self.state.is_world_process_zero:
                     # Flatten the list of lists into a single list
@@ -226,7 +230,7 @@ class LoggingTrainer(tf.Trainer):
                     # Put the data into the queue for the logging thread to process.
                     self.log_queue.put((self.state.global_step, consolidated_indices))
             else:
-                # Non-distributed case: only main process logs
+                # Non-distributed case (或 SKIP_INDICES_GATHER=1): only main process logs
                 if self.state.is_world_process_zero:
                     consolidated_indices = indices.cpu().tolist()
                     self.log_queue.put((self.state.global_step, consolidated_indices))
@@ -311,7 +315,7 @@ class TrainingArguments(tf.TrainingArguments):
     report_to: List[str] = field(default_factory=list)
     remove_unused_columns: bool = field(default=False)
     min_learning_rate: Optional[float] = field(default=None)
-    attn_type: Optional[str] = field(default="fa2")
+    attn_type: Optional[str] = field(default=None)  # None → auto: npu_fusion on NPU, fa2 on CUDA (脚本解析 auto 并传 --attn_type)
     image_area: Optional[int] = field(default=None)
     max_position_embeddings: Optional[int] = field(default=None)
     from_scratch: bool = field(default=False)
@@ -336,8 +340,10 @@ def load_model(model_args, model_config, training_args):
     attn_impl = training_args.attn_type
     if attn_impl in ("fa2", "flash_attention_2"):
         if _device_type != "cuda":
-            # fa2 is CUDA-only; NPU uses the npu_fusion path, CPU/others use sdpa.
-            attn_impl = "sdpa"
+            raise ValueError(
+                f"attn_type='{attn_impl}' is CUDA-only (got device={_device_type}); "
+                f"use attn_type='npu_fusion' on NPU (sdpa 加载 + BSH monkey-patch) or 'sdpa'."
+            )
         else:
             try:
                 import flash_attn  # noqa: F401
