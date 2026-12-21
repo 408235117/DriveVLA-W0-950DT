@@ -1,31 +1,77 @@
 #!/usr/bin/env bash
+#
+# DriveVLA-W0 Emu3 NPU 训练启动脚本 (drivingsdk-emu3-fusion)
+#
+# 所有训练超参与路径均可通过环境变量覆盖 (带默认值), 单机直接运行即用默认值;
+# 多机由外层 start_multi_node.sh 或手动注入 NNODES/RANK/MASTER_ADDR/MASTER_PORT。
+#
+# 主要环境变量:
+#   NGPUS / NNODES / RANK / MASTER_ADDR / MASTER_PORT   分布式参数
+#   DEVICE / ATTN_TYPE                                    NPU 路径 (默认 npu / npu_fusion)
+#   MODEL_NAME_OR_PATH / MODEL_CONFIG_PATH                模型权重 / 配置
+#   ACTION_TOKENIZER_PATH                                 FAST action tokenizer
+#   DATA_PATH                                              训练数据 pkl
+#   DEEPSPEED_CONFIG                                       DeepSpeed 配置 (默认 zero3_offload.json)
+#   LR / BATCH_SIZE / MAX_STEPS / GC_SKIP_LAST_LAYERS     训练超参
+#   WARMUP_STEPS / GRAD_ACCUM / MAX_POSITION_EMBEDDINGS   其余训练参数
+#   RUN_INFERENCE                                          训练后是否跑 inference (1/0, 默认 1)
+#   HCCL_IFNAME / HCCL_SOCKET_IFNAME                       多机 HCCL 网卡 (单机无害)
+#
+# 用法示例:
+#   MAX_STEPS=4 bash scripts/scripts_train/train_base_ar_withou_moe.sh          # smoke
+#   LR=8e-5 BATCH_SIZE=6 GC_SKIP_LAST_LAYERS=4 MAX_STEPS=4000 \
+#     bash scripts/scripts_train/train_base_ar_withou_moe.sh                    # 正式训练
+#   DEEPSPEED_CONFIG=scripts/sft/zero2_noffload.json MAX_STEPS=4 \
+#     bash scripts/scripts_train/train_base_ar_withou_moe.sh                    # 切 zero2
 
-NGPUS=${NGPUS:-8}
-DEVICE=${DEVICE:-npu}
-ATTN_TYPE=${ATTN_TYPE:-npu_fusion}
+set -euo pipefail
+
+# ==================== 仓库根目录 ====================
+# 脚本可从任意目录调用; ROOT 固定为本脚本所在目录的上两级 (仓库根)
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "$ROOT"
 
 # ==================== 分布式 / 多机参数 ====================
-# 单机: 直接使用默认值即可。
-# 多机: 各节点各起一次, 通过环境变量注入 (或由外层 start_multi_node.sh 设置):
-#   NNODES       节点数 (单机默认 1)
-#   RANK         本节点序号 (0..NNODES-1, 单机默认 0)
-#   MASTER_ADDR  node0 的 IP (多机必填, 单机默认 127.0.0.1)
-#   MASTER_PORT  torchrun 端口 (各节点须一致, 默认 23457)
+NGPUS=${NGPUS:-8}
 NNODES=${NNODES:-1}
-RANK=${RANK:-0}
+RANK=${RANK:-0}                      # torchrun --node_rank
 MASTER_ADDR=${MASTER_ADDR:-127.0.0.1}
 MASTER_PORT=${MASTER_PORT:-23457}
 
-DATAPATH='/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu/data/navsim/processed_data/meta/navsim_emu_vla_256_144_trainval_pre_1s.pkl'
-ACTION_TOKENIZER_PATH="/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu/pretrained_models/fast"
-EXP_NAME=train_navsim_vava_with_vision_loss
+# ==================== 设备 / Attention ====================
+DEVICE=${DEVICE:-npu}
+ATTN_TYPE=${ATTN_TYPE:-npu_fusion}
 
-export PYTHONPATH=$(pwd)
-export PYTHONPATH="/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu/reference/Emu3:$PYTHONPATH"
+# ==================== 路径 (按实际环境覆盖) ====================
+# 默认值与原硬编码一致; 部署时通过环境变量指向实际位置
+MODEL_NAME_OR_PATH=${MODEL_NAME_OR_PATH:-/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu/logs/train_nuplan_6va_v0.2_multi_node}
+MODEL_CONFIG_PATH=${MODEL_CONFIG_PATH:-/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu/configs/moe_fast_video.json}
+ACTION_TOKENIZER_PATH=${ACTION_TOKENIZER_PATH:-/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu/pretrained_models/fast}
+DATA_PATH=${DATA_PATH:-/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu/data/navsim/processed_data/meta/navsim_emu_vla_256_144_trainval_pre_1s.pkl}
+EXP_NAME=${EXP_NAME:-train_navsim_vava_with_vision_loss}
+
+# ==================== DeepSpeed 配置 ====================
+# 默认 zero3_offload: 需打 cpu_adam 补丁 (见 README_Emu3.md FAQ);
+# 显存充足建议改 zero2_noffload.json (无需补丁)。
+DEEPSPEED_CONFIG=${DEEPSPEED_CONFIG:-scripts/sft/zero3_offload.json}
+
+# ==================== 训练超参 (可覆盖) ====================
+LR=${LR:-8e-5}
+BATCH_SIZE=${BATCH_SIZE:-6}
+MAX_STEPS=${MAX_STEPS:-4000}
+WARMUP_STEPS=${WARMUP_STEPS:-50}
+GRAD_ACCUM=${GRAD_ACCUM:-1}
+MAX_POSITION_EMBEDDINGS=${MAX_POSITION_EMBEDDINGS:-1400}
+GC_SKIP_LAST_LAYERS=${GC_SKIP_LAST_LAYERS:-4}
+RUN_INFERENCE=${RUN_INFERENCE:-1}
+
+# ==================== Python 路径 ====================
+export PYTHONPATH="$ROOT:$PYTHONPATH"
+export PYTHONPATH="$ROOT/reference/Emu3:${PYTHONPATH}"
 
 # ==================== Emu3 NPU 融合功能配置 (功能性, 默认开启) ====================
-export GC_SKIP_LAST_LAYERS=${GC_SKIP_LAST_LAYERS:-4}                # 末 N 层不 recompute (modeling_emu3.py 已读取; 缺省则不生效)
-export CPU_AFFINITY_CONF=1                                          # NPU CPU 亲和性 (CANN runtime 消费)
+export GC_SKIP_LAST_LAYERS                         # 末 N 层不 recompute (modeling_emu3.py 读取)
+export CPU_AFFINITY_CONF=1                        # NPU CPU 亲和性 (CANN runtime 消费)
 export DRIVEVLA_SKIP_INDICES_GATHER=${DRIVEVLA_SKIP_INDICES_GATHER:-1}  # 跳过跨 rank indices all_gather, 仅 rank0 用本地
 
 # ==================== NPU 性能训练 env (默认开启) ====================
@@ -42,12 +88,12 @@ export TASK_QUEUE_ENABLE=2              # task queue 优化
 # export HCCL_DETERMINISTIC=TRUE
 
 # ==================== 多机 HCCL 通信配置 (多机必填; 具体值需按部署环境配置) ====================
-# ⚠ 以下取值为示例/默认, 实际部署需客户按集群环境配置:
+# ⚠ 以下取值为示例/默认, 实际部署需按集群环境配置:
 #   HCCL_IFNAME        HCCL 通信网卡名, 须与各节点实际网卡一致 (用 `ip addr` 查看, 如 enp39s0f3 / eth0 / bond0)
 #   HCCL_SOCKET_IFNAME  HCCL socket 通信网卡 (一般同 HCCL_IFNAME)
 #   HCCL_CONNECT_TIMEOUT / HCCL_EXEC_TIMEOUT  HCCL 建链/执行超时(秒), 多机大模型建议 ≥7200
 # 单机时这些变量无害 (HCCL 走节点内通信), 可保留。
-export HCCL_IFNAME=${HCCL_IFNAME:-enp39s0f3}                 # ⚠ 客户需按实际网卡配置
+export HCCL_IFNAME=${HCCL_IFNAME:-enp39s0f3}
 export HCCL_SOCKET_IFNAME=${HCCL_SOCKET_IFNAME:-${HCCL_IFNAME}}
 export HCCL_CONNECT_TIMEOUT=${HCCL_CONNECT_TIMEOUT:-7200}
 export HCCL_EXEC_TIMEOUT=${HCCL_EXEC_TIMEOUT:-7200}
@@ -55,6 +101,36 @@ export HCCL_EXEC_TIMEOUT=${HCCL_EXEC_TIMEOUT:-7200}
 export DEVICE
 export ATTN_TYPE
 
+# ==================== 预检: 关键路径是否存在 ====================
+for p in "$MODEL_NAME_OR_PATH" "$MODEL_CONFIG_PATH" "$ACTION_TOKENIZER_PATH" "$DEEPSPEED_CONFIG" "$DATA_PATH"; do
+  if [ ! -e "$p" ]; then
+    echo "[ERROR] 路径不存在: $p" >&2
+    echo "        请通过环境变量 (MODEL_NAME_OR_PATH / MODEL_CONFIG_PATH / ACTION_TOKENIZER_PATH / DEEPSPEED_CONFIG / DATA_PATH) 覆盖为实际路径" >&2
+    exit 1
+  fi
+done
+
+# ==================== 启动配置摘要 ====================
+echo "==================== DriveVLA-W0 Emu3 训练配置 ===================="
+echo "  ROOT:                    $ROOT"
+echo "  分布式:                  NNODES=$NNODES RANK=$RANK NGPUS=$NGPUS"
+echo "  master:                  $MASTER_ADDR:$MASTER_PORT"
+echo "  DEVICE/ATTN_TYPE:        $DEVICE / $ATTN_TYPE"
+echo "  model_name_or_path:      $MODEL_NAME_OR_PATH"
+echo "  model_config_path:       $MODEL_CONFIG_PATH"
+echo "  action_tokenizer_path:   $ACTION_TOKENIZER_PATH"
+echo "  data_path:               $DATA_PATH"
+echo "  deepspeed_config:        $DEEPSPEED_CONFIG"
+echo "  LR / BATCH_SIZE:         $LR / $BATCH_SIZE"
+echo "  MAX_STEPS:               $MAX_STEPS"
+echo "  GC_SKIP_LAST_LAYERS:     $GC_SKIP_LAST_LAYERS"
+echo "  max_position_embeddings: $MAX_POSITION_EMBEDDINGS"
+echo "  warmup / grad_accum:     $WARMUP_STEPS / $GRAD_ACCUM"
+echo "  RUN_INFERENCE:           $RUN_INFERENCE"
+echo "  HCCL_IFNAME:             $HCCL_IFNAME"
+echo "==================================================================="
+
+# ==================== 训练 ====================
 torchrun \
     --nproc_per_node=${NGPUS} \
     --nnodes=${NNODES} \
@@ -62,13 +138,13 @@ torchrun \
     --master_addr=${MASTER_ADDR} \
     --master_port=${MASTER_PORT} \
     utils/train_moe.py \
-    --model_name_or_path /mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu/logs/train_nuplan_6va_v0.2_multi_node \
-    --model_config_path /mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu/configs/moe_fast_video.json \
+    --model_name_or_path ${MODEL_NAME_OR_PATH} \
+    --model_config_path ${MODEL_CONFIG_PATH} \
     --actions_format fast \
     --action_tokenizer_path ${ACTION_TOKENIZER_PATH} \
-    --deepspeed scripts/sft/zero3_offload.json \
+    --deepspeed ${DEEPSPEED_CONFIG} \
     --output_dir logs/${EXP_NAME} \
-    --learning_rate 8e-5 \
+    --learning_rate ${LR} \
     --null_prompt_prob 0.15 \
     --weight_decay 0.1 \
     --min_learning_rate 1e-6 \
@@ -79,19 +155,19 @@ torchrun \
     --bf16 True \
     --attn_type ${ATTN_TYPE} \
     --tf32 False \
-    --data_path ${DATAPATH} \
-    --max_steps 4000 \
+    --data_path ${DATA_PATH} \
+    --max_steps ${MAX_STEPS} \
     --dataloader_num_workers 12 \
     --lr_scheduler_type cosine_with_min_lr \
-    --warmup_steps 50 \
-    --per_device_train_batch_size 6 \
+    --warmup_steps ${WARMUP_STEPS} \
+    --per_device_train_batch_size ${BATCH_SIZE} \
     --frames 1 \
     --action_frames 8 \
-    --max_position_embeddings 1400 \
+    --max_position_embeddings ${MAX_POSITION_EMBEDDINGS} \
     --seed 42 \
     --logging_steps 10 \
     --gradient_checkpointing True \
-    --gradient_accumulation_steps 1 \
+    --gradient_accumulation_steps ${GRAD_ACCUM} \
     --save_strategy steps \
     --save_steps 20000 \
     --eval_strategy no \
@@ -106,11 +182,17 @@ torchrun \
     --eval_accumulation_steps 1 \
     --use_previous_actions True \
     --report_to tensorboard \
-    --data_type navsim_vava \
+    --data_type navsim_vava
 
-# inference
-torchrun --nproc_per_node=${NGPUS} inference/vla/inference_action_navsim_with_previous_action_last_VAVA.py \
-    --emu_hub "/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu/logs/${EXP_NAME}" \
-    --output_dir "/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu/logs/${EXP_NAME}/json_output_VAVA" \
-    --train_meta_pkl "/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu/data/navsim/processed_data/meta/navsim_emu_vla_256_144_test_pre_1s.pkl" \
-    --input_num_frame "1"
+# ==================== Inference (可选) ====================
+# smoke 测试 (MAX_STEPS 小 + save_steps 大) 不会保存 checkpoint, 此时推理无意义, 用 RUN_INFERENCE=0 跳过。
+if [ "${RUN_INFERENCE}" = "1" ]; then
+  echo "==================== Inference ===================="
+  torchrun --nproc_per_node=${NGPUS} inference/vla/inference_action_navsim_with_previous_action_last_VAVA.py \
+      --emu_hub "logs/${EXP_NAME}" \
+      --output_dir "logs/${EXP_NAME}/json_output_VAVA" \
+      --train_meta_pkl "${DATA_PATH}" \
+      --input_num_frame "1"
+else
+  echo "[INFO] RUN_INFERENCE=0, 跳过 inference。"
+fi
