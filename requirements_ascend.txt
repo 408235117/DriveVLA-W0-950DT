@@ -1,0 +1,58 @@
+#
+# Ascend NPU environment dependencies.
+#
+# Usage:
+#   pip install -r requirements_ascend.txt
+#
+# This file is standalone — it does NOT reference requirements.txt.
+# requirements.txt is for CUDA-only environments.
+#
+
+# ─── torch / torch_npu / torchvision ──────────────────────────────
+# 由基础镜像自带, 不要再 pip 安装, 以免覆盖镜像版本导致与 CANN 不匹配。
+# 仅校验:
+#   python -c "import torch, torch_npu; print(torch.__version__, torch_npu.__version__, torch.npu.is_available())"
+#
+# 若确实需要自行安装, 必须与镜像内 CANN 版本严格匹配, 且 torch/torchvision/torchaudio 带 +cpu、--no-deps,
+# 避免覆盖镜像自带的 torch_npu。具体版本以镜像内实际版本为准。
+
+# ─── CANN toolkit (system-level, not pip) ────────────────────────────
+# 镜像自带 CANN; 进入容器后 source 环境:
+#   source /usr/local/Ascend/ascend-toolkit/set_env.sh
+
+# ─── Core dependencies ─────────────────────────────────────────────
+transformers[torch]==4.44.0
+tiktoken==0.6.0
+pillow
+deepspeed==0.19.7
+accelerate==1.15.0
+numpy==1.26.4
+safetensors==0.8.0
+tokenizers==0.19.1
+einops==0.8.2
+scipy==1.13.1
+
+# ─── NPU specific ───────────────────────────────────────────────────
+triton-ascend==3.6.0
+
+# ─── Monitoring & logging ─────────────────────────────────────────
+tensorboard==2.21.0
+wandb==0.28.1
+
+# ─── Note: datasets package ───────────────────────────────────────
+# HuggingFace "datasets" (5.0.1, transitive dep of transformers[torch]) may
+# shadow the local utils/datasets.py on sys.path. The local file is kept as
+# utils/datasets.py (NOT renamed) per the drivingsdk convention; if import
+# conflicts arise, run the trainer with the repo root ahead of site-packages
+# on PYTHONPATH, or uninstall the HF datasets package.
+
+# ─── Note: msprobe ────────────────────────────────────────────────
+# train_moe.py calls msprobe.pytorch.seed_all(seed=1234, mode=True,
+# rm_dropout=True) at import time for precision-alignment / cross-platform
+# (NPU vs GPU) deterministic comparison. The import is guarded — the training
+# path still imports when msprobe is absent; the opt-in set_reproducibility() /
+# disable_model_dropout() (gated by --deterministic) provide the equivalent
+# pure-torch determinism as a fallback.
+# msprobe is provided by MindStudio Precision Toolkit (not on PyPI):
+#   pip install msprobe  (if available from internal registry)
+# or manually copy to site-packages/msprobe/
