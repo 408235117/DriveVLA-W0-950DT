@@ -13,6 +13,9 @@ class ModelArguments:
     tune_mm_vision: bool = field(default=False)
     model_type: str = field(default="qwen2.5vl")
     sd_model_path: Optional[str] = field(default=None)
+    # Opt-in deterministic mode: seed before model build, enable deterministic
+    # kernels/communication, and disable dropout.
+    deterministic: bool = field(default=False)
 
 @dataclass
 class DataArguments:
