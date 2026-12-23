@@ -71,7 +71,7 @@ source "$ROOT/scripts/scripts_train/env_npu.sh"
 
 cd "$ROOT"
 
-export PYTHONPATH="$ROOT:$ROOT/reference/Qwen2.5-VL/qwen-vl-finetune:$ROOT/reference/transformers/src${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH="$ROOT:$ROOT/reference/Qwen2.5-VL/qwen-vl-finetune${PYTHONPATH:+:$PYTHONPATH}"
 export TOKENIZERS_PARALLELISM=false
 export ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}"
 export HCCL_SOCKET_IFNAME="${HCCL_SOCKET_IFNAME:-enp39s0f3}"

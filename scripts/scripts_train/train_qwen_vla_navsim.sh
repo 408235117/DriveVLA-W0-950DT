@@ -256,7 +256,7 @@ fi
 # Path / runtime setup
 # ============================================================
 cd "$ROOT"
-export PYTHONPATH="$ROOT:$ROOT/reference/Qwen2.5-VL/qwen-vl-finetune:$ROOT/reference/transformers/src${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH="$ROOT:$ROOT/reference/Qwen2.5-VL/qwen-vl-finetune${PYTHONPATH:+:$PYTHONPATH}"
 export TOKENIZERS_PARALLELISM=false
 
 if [ "$SAVE_MODEL" = "True" ]; then
