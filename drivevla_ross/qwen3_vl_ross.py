@@ -73,9 +73,7 @@ class Qwen3VLForConditionalGenerationROSS(Qwen3VLForConditionalGeneration):
         )
         vae_path = sd_model_path.replace("/unet", "/vae")
         try:
-            self.vae = AutoencoderKL.from_pretrained(
-                vae_path, use_safetensors=True, low_cpu_mem_usage=False
-            )
+            self.vae = AutoencoderKL.from_config(AutoencoderKL.load_config(vae_path))
         except Exception:
             self.vae = AutoencoderKL.from_pretrained(
                 vae_path, allow_pickle=True, low_cpu_mem_usage=False
