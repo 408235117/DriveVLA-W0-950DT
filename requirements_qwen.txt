@@ -40,6 +40,10 @@ torch_npu==2.11.0
 
 transformers==4.57.6
 
+# mx_driving is required for the Qwen3-VL NPU kernel patches (QWen3VLNPU).
+# Install it from the DrivingSDK repository or its prebuilt wheel; it is not
+# pulled from PyPI by this file.
+
 # --- runtime / training ---
 deepspeed==0.17.6
 accelerate
@@ -52,8 +56,8 @@ tqdm
 safetensors
 
 # --- Qwen2.5-VL + ROSS ---
-diffusers==0.39.0       # 0.41 imports hf-hub>=1 symbols; transformers 4.56 pins <1.0
-huggingface_hub==0.36.2 # transformers 4.56 requires >=0.34,<1.0
+diffusers==0.39.0       # 0.41 imports hf-hub>=1 symbols; transformers 4.57 pins <1.0
+huggingface_hub==0.36.2 # transformers 4.57 requires >=0.34,<1.0
 einops==0.8.1
 scipy                   # FAST action tokenizer (scipy.fft dct/idct)
 # decord is NOT required: it has no aarch64 wheels, and the VLA image path

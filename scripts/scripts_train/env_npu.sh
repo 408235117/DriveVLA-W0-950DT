@@ -48,9 +48,9 @@ export ASCEND_LAUNCH_BLOCKING=${ASCEND_LAUNCH_BLOCKING:-0}
 
 # ROSS 训练特性开关（详见 README_ASCEND.md Qwen3-VL 路径）
 export ROSS_VALID_CE=${ROSS_VALID_CE:-1}
-export ROSS_NPU_RMSNORM=${ROSS_NPU_RMSNORM:-1}
-export ROSS_NPU_ROPE=${ROSS_NPU_ROPE:-1}
 export ROSS_STEP_TIMING=${ROSS_STEP_TIMING:-1}
+# Qwen3-VL text RMSNorm / vision RoPE / placeholder mask / perf patches are
+# provided by mx_driving.patcher.QWen3VLNPU (applied in drivevla_ross.npu).
 
 # Dataloader pin_memory 需要充足的锁页内存
 ulimit -l unlimited 2>/dev/null || true

@@ -111,7 +111,9 @@ pip install numpy==1.26.4 pandas==2.2.3 -i https://pypi.tuna.tsinghua.edu.cn/sim
 
 #### Qwen3-VL 路径
 
-Qwen3-VL 路径使用 `requirements_qwen.txt`，固定 CANN 9.1.0 + torch_npu 2.11.0 组合，并以 editable 方式安装 `./reference/transformers`（4.56.0 + Qwen3-VL / NPU FA2 / 融合算子补丁）。
+Qwen3-VL 路径使用 `requirements_qwen.txt`，固定 CANN 9.1.0 + torch_npu 2.11.0 组合，并安装 `transformers==4.57.6`（原生支持 Qwen3-VL）。NPU 算子补丁由 DrivingSDK 的 `mx_driving` 提供：训练/推理入口在导入 `transformers` 前自动执行 `Patcher().add(QWen3VLNPU).apply()`。
+
+`mx_driving` 需按 DrivingSDK 安装说明单独安装（从 DrivingSDK 源码编译 wheel 或使用匹配的预编译 wheel），不通过 `requirements_qwen.txt` 从 PyPI 固定版本。
 
 在宿主机拉取 CANN 9.1.0 基础镜像（openeuler 24.03 / Python 3.12 devel）：
 
@@ -133,10 +135,10 @@ pip install -r requirements_qwen.txt
 # 校验
 python -c "import torch, torch_npu, transformers; \
 print(torch.__version__, torch_npu.__version__, torch.npu.is_available(), transformers.__version__)"
-# 期望：2.11.0+cpu 2.11.0 True 4.56.0
+# 期望：2.11.0+cpu 2.11.0 True 4.57.6
 ```
 
-`requirements_qwen.txt` 已固定 torch 2.11.0+cpu / torchvision 0.26.0+cpu / torchaudio 2.11.0+cpu / torch_npu 2.11.0，对应 CANN 9.1.0；不要混用 CANN 9.2 / torch 2.14 镜像。`transformers==4.44.0` 无法加载 Qwen3-VL。
+`requirements_qwen.txt` 已固定 torch 2.11.0+cpu / torchvision 0.26.0+cpu / torchaudio 2.11.0+cpu / torch_npu 2.11.0 / transformers 4.57.6，对应 CANN 9.1.0；不要混用 CANN 9.2 / torch 2.14 镜像。`transformers==4.44.0` 无法加载 Qwen3-VL。
 
 ### 准备数据集
 
@@ -350,7 +352,6 @@ export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 
    ```shell
    cd $CODE_DIR
-   export ROSS_FUSED_GATEUP=1   # 可选，Qwen3-VL bs24 实测 +0.3 pp
 
    bash scripts/scripts_train/train_qwen_vla_navsim.sh \
      --model_name_or_path $WEIGHTS_DIR/Qwen3-VL-8B-Instruct \
@@ -373,7 +374,7 @@ export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 | `--max_pixels` | 最佳点 `903168`（L≈1774）；默认 `150528` 仅用于省显存 |
 | `--max_steps` / `--learning_rate` / `--warmup_steps` | 默认 `4000` / `5e-5` / `50` |
 | `--zero_stage` | 默认 `2`（`scripts/sft/zero2.json`，无 CPU offload）；可选 `3` |
-| `--attn_type` | 默认 `fa2`（NPU 使用 vendored FA2 路径）；`sdpa` / `eager` 可选 |
+| `--attn_type` | 默认 `fa2`（NPU 使用 transformers FA2 路径）；`sdpa` 可选 |
 | `--fp` | 默认 `bf16` |
 | `--cur_frame_idx` / `--future_nums` | 默认 `3` / `8`，对应 NAVSIM pickle 的 `-3..+8` 窗口 |
 | `--use_previous_actions` | 保持 `false`（ROSS 头断言恰好 2 个动作段） |
@@ -390,10 +391,10 @@ export INF_NAN_MODE_ENABLE=1
 export HCCL_DETERMINISTIC=TRUE
 export ASCEND_LAUNCH_BLOCKING=0
 export ROSS_VALID_CE=1
-export ROSS_NPU_RMSNORM=1
-export ROSS_NPU_ROPE=1
 export ROSS_STEP_TIMING=1
 ```
+
+`QWen3VLNPU` 会在 NPU 上为 Qwen3-VL 应用 RMSNorm / vision RoPE / 占位掩码 / 性能补丁；`ROSS_VALID_CE` 由本仓 `drivevla_ross` 实现 valid-token CE。
 
 输出目录为 `--output_dir/--exp_name`，启动命令记录在 `startup_command.txt`；使用相同 `--output_dir` 和 `--exp_name` 重跑时自动从 `checkpoint-*` 恢复。当前启动脚本仅支持单机（`torchrun --nnodes=1`）。
 
