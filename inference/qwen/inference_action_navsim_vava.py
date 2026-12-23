@@ -12,6 +12,11 @@ import torch.distributed as dist
 from torch.nn.utils.rnn import pad_sequence
 from tqdm import tqdm
 
+# Project root - dynamically get the project root directory
+PROJECT_ROOT = str(Path(__file__).resolve().parent.parent.parent)
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
 try:
     import torch_npu  # noqa: F401
     _HAS_NPU = hasattr(torch, "npu") and torch.npu.is_available()
@@ -24,11 +29,6 @@ apply_npu_kernel_patches()
 from transformers import LogitsProcessor, AutoConfig
 from transformers.configuration_utils import PretrainedConfig
 
-
-# Project root - dynamically get the project root directory
-PROJECT_ROOT = str(Path(__file__).resolve().parent.parent.parent)
-if PROJECT_ROOT not in sys.path:
-    sys.path.insert(0, PROJECT_ROOT)
 
 # Add train and qwen-vl reference paths
 train_dir = os.path.join(PROJECT_ROOT, "train")

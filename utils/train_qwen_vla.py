@@ -6,6 +6,10 @@ Combines Qwen-VL's multimodal capabilities with VLA action prediction
 import os
 import sys
 
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
 
 def _deterministic_requested(argv):
     for i, arg in enumerate(argv):
