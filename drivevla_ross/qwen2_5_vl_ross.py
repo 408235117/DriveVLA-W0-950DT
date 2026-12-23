@@ -71,10 +71,14 @@ class Qwen2_5_VLForConditionalGenerationROSS(Qwen2_5_VLForConditionalGeneration)
         vae_path = getattr(config, 'sd_model_path', 'pretrained_models/stable-diffusion-v1-5/unet').replace('/unet', '/vae')
         try:
             # 尝试不使用 pickle 加载 (safetensors)
-            self.vae = AutoencoderKL.from_pretrained(vae_path, use_safetensors=True)
+            self.vae = AutoencoderKL.from_pretrained(
+                vae_path, use_safetensors=True, low_cpu_mem_usage=False
+            )
         except:
             # 如果失败，则使用 pickle 格式
-            self.vae = AutoencoderKL.from_pretrained(vae_path, allow_pickle=True)
+            self.vae = AutoencoderKL.from_pretrained(
+                vae_path, allow_pickle=True, low_cpu_mem_usage=False
+            )
         self.vae.eval()
         self.vae.requires_grad_(False)
         self.vae_shift_factor = self.vae.config.shift_factor if self.vae.config.shift_factor is not None else 0.

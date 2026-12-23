@@ -33,7 +33,9 @@ class RossStableDiffusionXOmni(nn.Module):
         self.ln_pre_a = nn.LayerNorm(z_channel, elementwise_affine=False)
 
         self.unet_path = unet_path
-        self.unet = UNet2DConditionModel.from_pretrained(unet_path)
+        self.unet = UNet2DConditionModel.from_pretrained(
+            unet_path, low_cpu_mem_usage=False
+        )
         self.unet.train()
         self.unet.requires_grad_(True)
         # self.unet.eval()
