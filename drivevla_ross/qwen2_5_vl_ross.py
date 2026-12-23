@@ -5,8 +5,7 @@ for image and action tokens based on provided spans.
 """
 
 import torch
-from torch import nn
-from typing import Optional, Union, List, Tuple, Dict, Any
+from typing import Optional, Union, Tuple, Any
 from dataclasses import dataclass
 from einops import rearrange
 from diffusers import AutoencoderKL
@@ -18,6 +17,7 @@ from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import (
 from transformers.models.qwen2_5_vl.configuration_qwen2_5_vl import Qwen2_5_VLConfig
 from transformers.utils import ModelOutput
 from .denoiser_sd import RossStableDiffusionXOmni
+from .ross_masks import RossHiddenMasksMixin, prepare_ross_masks
 
 ## 直接copy
 @dataclass
@@ -52,7 +52,7 @@ class Qwen2_5_VLConfigROSS(Qwen2_5_VLConfig):
         self.sd_model_path = sd_model_path
 
 
-class Qwen2_5_VLForConditionalGenerationROSS(Qwen2_5_VLForConditionalGeneration):
+class Qwen2_5_VLForConditionalGenerationROSS(Qwen2_5_VLForConditionalGeneration, RossHiddenMasksMixin):
 
     config_class = Qwen2_5_VLConfigROSS
     
@@ -83,152 +83,6 @@ class Qwen2_5_VLForConditionalGenerationROSS(Qwen2_5_VLForConditionalGeneration)
         self.vae_scaling_factor = self.vae.config.scaling_factor if self.vae.config.scaling_factor is not None else 1.
         
         self.post_init()
-    
-    def extract_hidden_with_masks(
-        self,
-        hidden: torch.Tensor,  # [B, L, C]
-        image_masks: Optional[torch.Tensor] = None,  # [B, T, N, L] boolean
-        action_masks: Optional[torch.Tensor] = None,  # [B, T, L] boolean
-    ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
-        """
-        Extract hidden states using structured boolean masks.
-        
-        Args:
-            hidden: [B, L, C] hidden states
-            image_masks: [B, T, N, L] boolean mask for image tokens (T time steps, N images per step)
-            action_masks: [B, T, L] boolean mask for action tokens (T time steps)
-            
-        Returns:
-            image_hidden: [B, T, N, L_img, C] extracted image hidden states
-            action_hidden: [B, T, L_act, C] extracted action hidden states
-        """
-        B, L, C = hidden.shape
-        image_hidden = None
-        action_hidden = None
-        
-        # Extract image hidden states
-        if image_masks is not None:
-            # image_masks: [B, T, N, L]
-            B_mask, T, N, L_mask = image_masks.shape
-            
-            # Ensure mask length matches hidden length
-            if L_mask != L:
-                if L_mask > L:
-                    image_masks = image_masks[..., :L]
-                    L_mask = L
-                else:
-                    # Pad mask to match hidden length
-                    pad_len = L - L_mask
-                    image_masks = torch.nn.functional.pad(image_masks, (0, pad_len), value=False)
-                    L_mask = L
-            
-            # Extract tokens for each time step and image
-            image_hidden_list = []
-            for t in range(T):
-                time_step_images = []
-                for n in range(N):
-                    batch_images = []
-                    for b in range(B):
-                        mask = image_masks[b, t, n]  # [L]
-                        if mask.any():
-                            # Extract tokens where mask is True
-                            extracted = hidden[b][mask]  # [num_tokens, C]
-                            batch_images.append(extracted)
-                        else:
-                            # No tokens for this image, use empty tensor
-                            batch_images.append(torch.zeros(0, C, device=hidden.device, dtype=hidden.dtype))
-                    
-                    # Pad to same length within each (t, n)
-                    max_tokens = max(img.shape[0] for img in batch_images) if batch_images else 0
-                    if max_tokens > 0:
-                        padded_batch = []
-                        for img in batch_images:
-                            if img.shape[0] < max_tokens:
-                                pad_len = max_tokens - img.shape[0]
-                                img = torch.cat([img, torch.zeros(pad_len, C, device=img.device, dtype=img.dtype)], dim=0)
-                            padded_batch.append(img)
-                        time_step_images.append(torch.stack(padded_batch, dim=0))  # [B, L_img, C]
-                    else:
-                        time_step_images.append(torch.zeros(B, 0, C, device=hidden.device, dtype=hidden.dtype))
-                
-                # Stack images for this time step: [N, B, L_img, C]
-                if time_step_images:
-                    time_tensor = torch.stack(time_step_images, dim=0)  # [N, B, L_img, C]
-                    time_tensor = time_tensor.permute(1, 0, 2, 3)  # [B, N, L_img, C]
-                    image_hidden_list.append(time_tensor)
-            
-            if image_hidden_list:
-                # 先在时间维统一 L_img 再堆叠
-                max_l_img = max(t.size(2) for t in image_hidden_list)  # [B, N, L_img, C]
-                padded_time = []
-                for t_tensor in image_hidden_list:
-                    cur_l = t_tensor.size(2)
-                    if cur_l < max_l_img:
-                        pad_len = max_l_img - cur_l
-                        # 仅在 L 维（倒数第二维）右侧补零
-                        t_tensor = torch.nn.functional.pad(t_tensor, (0, 0, 0, pad_len), value=0)
-                    padded_time.append(t_tensor)
-                # Stack time steps: [B, T, N, L_img, C]
-                image_hidden = torch.stack(padded_time, dim=1)
-        
-        # Extract action hidden states
-        if action_masks is not None:
-            # action_masks: [B, T, L]
-            B_mask, T, L_mask = action_masks.shape
-            
-            # Ensure mask length matches hidden length
-            if L_mask != L:
-                if L_mask > L:
-                    action_masks = action_masks[..., :L]
-                    L_mask = L
-                else:
-                    # Pad mask to match hidden length
-                    pad_len = L - L_mask
-                    action_masks = torch.nn.functional.pad(action_masks, (0, pad_len), value=False)
-                    L_mask = L
-            
-            # Extract tokens for each time step
-            action_hidden_list = []
-            for t in range(T):
-                batch_actions = []
-                for b in range(B):
-                    mask = action_masks[b, t]  # [L]
-                    if mask.any():
-                        # Extract tokens where mask is True
-                        extracted = hidden[b][mask]  # [num_tokens, C]
-                        batch_actions.append(extracted)
-                    else:
-                        # No tokens for this action, use empty tensor
-                        batch_actions.append(torch.zeros(0, C, device=hidden.device, dtype=hidden.dtype))
-                
-                # Pad to same length within each time step
-                max_tokens = max(act.shape[0] for act in batch_actions) if batch_actions else 0
-                if max_tokens > 0:
-                    padded_batch = []
-                    for act in batch_actions:
-                        if act.shape[0] < max_tokens:
-                            pad_len = max_tokens - act.shape[0]
-                            act = torch.cat([act, torch.zeros(pad_len, C, device=act.device, dtype=act.dtype)], dim=0)
-                        padded_batch.append(act)
-                    action_hidden_list.append(torch.stack(padded_batch, dim=0))  # [B, L_act, C]
-                else:
-                    action_hidden_list.append(torch.zeros(B, 0, C, device=hidden.device, dtype=hidden.dtype))
-            
-            if action_hidden_list:
-                # 先在时间维统一 L_act 再堆叠
-                max_l_act = max(t.size(1) for t in action_hidden_list)  # [B, L_act, C]
-                padded_time = []
-                for t_tensor in action_hidden_list:
-                    cur_l = t_tensor.size(1)
-                    if cur_l < max_l_act:
-                        pad_len = max_l_act - cur_l
-                        # 仅在 L 维（倒数第二维）右侧补零
-                        t_tensor = torch.nn.functional.pad(t_tensor, (0, 0, 0, pad_len), value=0)
-                    padded_time.append(t_tensor)
-                # Stack time steps: [B, T, L_act, C]
-                action_hidden = torch.stack(padded_time, dim=1)
-        
-        return image_hidden, action_hidden
     
     def forward(
         self,
@@ -288,43 +142,10 @@ class Qwen2_5_VLForConditionalGenerationROSS(Qwen2_5_VLForConditionalGeneration)
         
         last_hidden = outputs.hidden_states[-1]  # [B, L, C]
         
-        # 如果 collator 已经提供了按 batch 拼接且长度对齐的张量，直接使用；
-        # 否则在这里进行一次性填充并拼接为张量。
-        def _pad_and_cat_list(mask_list: list, target_len: int) -> torch.Tensor:
-            padded_list = []
-            for m in mask_list:
-                pad = target_len - m.shape[-1]
-                if pad > 0:
-                    m = torch.nn.functional.pad(m, (0, pad), mode='constant', value=0)
-                padded_list.append(m)
-            return torch.cat(padded_list, dim=0)
+        image_token_masks, action_future_masks = prepare_ross_masks(
+            image_token_masks, action_future_masks
+        )
 
-        if image_token_masks is not None:
-            if isinstance(image_token_masks, (list, tuple)):
-                img_max_len = max(m.shape[-1] for m in image_token_masks)
-            else:
-                img_max_len = image_token_masks.shape[-1]
-        else:
-            img_max_len = 0
-
-        if action_future_masks is not None:
-            if isinstance(action_future_masks, (list, tuple)):
-                act_max_len = max(m.shape[-1] for m in action_future_masks)
-            else:
-                act_max_len = action_future_masks.shape[-1]
-        else:
-            act_max_len = 0
-
-        target_length = max(img_max_len, act_max_len)
-
-        if image_token_masks is not None and isinstance(image_token_masks, (list, tuple)):
-            image_token_masks = _pad_and_cat_list(image_token_masks, target_length)
-        # 若为张量则保持不变
-
-        if action_future_masks is not None and isinstance(action_future_masks, (list, tuple)):
-            action_future_masks = _pad_and_cat_list(action_future_masks, target_length)
-        # 若为张量则保持不变
-            
         # Extract hidden states using masks
         if (self.extract_image_hidden or self.extract_action_hidden) and (image_token_masks is not None or action_future_masks is not None):
             image_hidden, action_hidden = self.extract_hidden_with_masks(

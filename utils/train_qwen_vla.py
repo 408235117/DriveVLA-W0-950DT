@@ -350,12 +350,6 @@ def setup_vla_model_and_tokenizer(model_args, training_args):
         model.denoiser.factor.zero_()
         model.denoiser.factor_a.zero_()
 
-    from drivevla_ross import npu_fused_ops
-    npu_fused_ops.probe_backward_support(int(os.environ.get("LOCAL_RANK", 0)))
-    fused_blocks = npu_fused_ops.fuse_unet_group_norm_silu(model.denoiser.unet)
-    rank0_print(f"[fused] backward support: {npu_fused_ops.backward_status()}")
-    rank0_print(f"[fused] ResNet GN+SiLU blocks fused: {fused_blocks}")
-
     tokenizer, model, _ = check_and_add_vla_tokens(tokenizer, model)
 
     if bool(getattr(model_args, "deterministic", False)):
