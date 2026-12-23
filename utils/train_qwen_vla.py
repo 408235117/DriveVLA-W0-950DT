@@ -106,7 +106,7 @@ local_rank = None
 
 
 def npu_fa2_available() -> bool:
-    """Whether the vendored Ascend FA2 adapter can run on this process."""
+    """Whether NPU FA2 is available on this process."""
     return hasattr(torch, "npu") and torch.npu.is_available()
 
 
