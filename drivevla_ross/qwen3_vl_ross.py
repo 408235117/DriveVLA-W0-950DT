@@ -91,10 +91,13 @@ class Qwen3VLForConditionalGenerationROSS(Qwen3VLForConditionalGeneration):
         """Use valid-token CE path when enabled; otherwise delegate upstream."""
         labels = kwargs.get("labels")
         logits_to_keep = kwargs.get("logits_to_keep", 0)
+        full_logits = logits_to_keep is None or (
+            isinstance(logits_to_keep, int) and logits_to_keep == 0
+        )
         if (
             os.getenv("ROSS_VALID_CE", "0") == "1"
             and labels is not None
-            and logits_to_keep in (0, None)
+            and full_logits
             and kwargs.get("shift_labels") is None
         ):
             return self._forward_base_valid_ce(**kwargs)
@@ -131,7 +134,14 @@ class Qwen3VLForConditionalGenerationROSS(Qwen3VLForConditionalGeneration):
             **kwargs,
         )
         hidden_states = outputs[0]
-        slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
+        if logits_to_keep is None or (
+            isinstance(logits_to_keep, int) and logits_to_keep == 0
+        ):
+            slice_indices = slice(None, None)
+        elif isinstance(logits_to_keep, int):
+            slice_indices = slice(-logits_to_keep, None)
+        else:
+            slice_indices = logits_to_keep
         loss = valid_token_ce_loss(
             hidden_states[:, slice_indices, :],
             self.lm_head,
