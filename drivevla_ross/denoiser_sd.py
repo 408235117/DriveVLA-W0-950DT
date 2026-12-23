@@ -15,6 +15,17 @@ from diffusers.pipelines.stable_diffusion.pipeline_stable_diffusion import retri
 from .unet_2d_condition import UNet2DConditionModel
 
 
+class _RossLinear(nn.Linear):
+    """Linear layer whose init still works under transformers' no_init_weights."""
+
+    def reset_parameters(self):
+        bound = 1.0 / math.sqrt(self.in_features)
+        with torch.no_grad():
+            self.weight.uniform_(-bound, bound)
+            if self.bias is not None:
+                self.bias.uniform_(-bound, bound)
+
+
 class RossStableDiffusionXOmni(nn.Module):
     def __init__(
         self,
@@ -42,27 +53,19 @@ class RossStableDiffusionXOmni(nn.Module):
         # self.unet.conv_in.requires_grad_(True)
 
         mlp_out = self.unet.config.block_out_channels[0]
-        mlp_modules = [nn.Linear(z_channel, mlp_out)]
+        mlp_modules = [_RossLinear(z_channel, mlp_out)]
         for _ in range(1, mlp_depth):
             mlp_modules.append(nn.GELU())
-            mlp_modules.append(nn.Linear(mlp_out, mlp_out, bias=False))
+            mlp_modules.append(_RossLinear(mlp_out, mlp_out, bias=False))
         self.mlp = nn.Sequential(*mlp_modules)
         self.factor = nn.Parameter(torch.tensor(0.), requires_grad=True)
 
-        mlp_modules_a = [nn.Linear(z_channel, mlp_out)]
+        mlp_modules_a = [_RossLinear(z_channel, mlp_out)]
         for _ in range(1, mlp_depth):
             mlp_modules_a.append(nn.GELU())
-            mlp_modules_a.append(nn.Linear(mlp_out, mlp_out, bias=False))
+            mlp_modules_a.append(_RossLinear(mlp_out, mlp_out, bias=False))
         self.mlp_a = nn.Sequential(*mlp_modules_a)
         self.factor_a = nn.Parameter(torch.tensor(0.), requires_grad=True)
-
-        # ``from_pretrained`` runs under transformers' no_init_weights context;
-        # custom MLPs are not in the base checkpoint, so explicitly zero them
-        # to avoid uninitialized memory and keep runs bitwise reproducible.
-        for module in (self.mlp, self.mlp_a):
-            for param in module.parameters():
-                with torch.no_grad():
-                    param.zero_()
 
         self.noise_scheduler = DDPMScheduler.from_pretrained(unet_path.replace("/unet", "/scheduler"))
 
