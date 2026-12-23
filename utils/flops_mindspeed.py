@@ -227,7 +227,7 @@ def measure_ross_flops(
     dtype = torch.bfloat16 if device != "cpu" else torch.float32
 
     from diffusers import AutoencoderKL
-    from drivevla_ross.unet_2d_condition import UNet2DConditionModel
+    from drivevla_ross.denoiser_sd import UNet2DConditionModel
 
     unet = UNet2DConditionModel.from_pretrained(f"{sd_path}/unet", torch_dtype=dtype).to(device).eval()
     vae = AutoencoderKL.from_pretrained(f"{sd_path}/vae", torch_dtype=dtype).to(device).eval()

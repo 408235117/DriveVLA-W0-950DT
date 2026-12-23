@@ -335,7 +335,7 @@ def setup_vla_model_and_tokenizer(model_args, training_args):
             trust_remote_code=True,
     )
     from diffusers import AutoencoderKL
-    from drivevla_ross.unet_2d_condition import UNet2DConditionModel
+    from drivevla_ross.denoiser_sd import UNet2DConditionModel
     model.vae = AutoencoderKL.from_pretrained(model_args.sd_model_path.replace("/unet", "/vae"), torch_dtype=model.dtype)
     model.vae.eval()
     model.vae.requires_grad_(False)

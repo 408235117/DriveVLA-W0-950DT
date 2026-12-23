@@ -25,7 +25,7 @@ class NoVendoredRuntimeImportsTest(unittest.TestCase):
         self.assertIn("apply_npu_kernel_patches", text)
         self.assertIn("drivevla_ross.qwen2_5_vl_ross", text)
         self.assertIn("drivevla_ross.qwen3_vl_ross", text)
-        self.assertIn("drivevla_ross.unet_2d_condition", text)
+        self.assertIn("drivevla_ross.denoiser_sd", text)
         self.assertIn("drivevla_ross", text)
         self.assertNotIn("from reference.transformers", text)
 

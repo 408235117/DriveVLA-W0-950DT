@@ -22,8 +22,41 @@ from transformers.models.qwen3_vl.modeling_qwen3_vl import (
 from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLConfig
 from transformers.utils.generic import check_model_inputs
 from .denoiser_sd import RossStableDiffusionXOmni
-from .ross_masks import RossHiddenMasksMixin, prepare_ross_masks
+from .upstream_ross import Qwen2_5_VLForConditionalGenerationROSSBase as _OriginalQwen2_5ROSS
 from .valid_ce import valid_token_ce_loss
+
+
+def _prepare_ross_masks(image_token_masks, action_future_masks):
+    """Pad per-sample mask lists to one length and concatenate along batch."""
+    def _pad_and_cat(mask_list, target_len):
+        padded = []
+        for mask in mask_list:
+            pad = target_len - mask.shape[-1]
+            if pad > 0:
+                mask = torch.nn.functional.pad(mask, (0, pad), mode="constant", value=0)
+            padded.append(mask)
+        return torch.cat(padded, dim=0)
+
+    img_max_len = 0
+    if image_token_masks is not None:
+        img_max_len = (
+            max(m.shape[-1] for m in image_token_masks)
+            if isinstance(image_token_masks, (list, tuple))
+            else image_token_masks.shape[-1]
+        )
+    act_max_len = 0
+    if action_future_masks is not None:
+        act_max_len = (
+            max(m.shape[-1] for m in action_future_masks)
+            if isinstance(action_future_masks, (list, tuple))
+            else action_future_masks.shape[-1]
+        )
+    target_length = max(img_max_len, act_max_len)
+    if isinstance(image_token_masks, (list, tuple)):
+        image_token_masks = _pad_and_cat(image_token_masks, target_length)
+    if isinstance(action_future_masks, (list, tuple)):
+        action_future_masks = _pad_and_cat(action_future_masks, target_length)
+    return image_token_masks, action_future_masks
 
 
 @dataclass
@@ -52,7 +85,9 @@ class Qwen3VLConfigROSS(Qwen3VLConfig):
         self.sd_model_path = sd_model_path
 
 
-class Qwen3VLForConditionalGenerationROSS(Qwen3VLForConditionalGeneration, RossHiddenMasksMixin):
+class Qwen3VLForConditionalGenerationROSS(Qwen3VLForConditionalGeneration):
+    # Reuse the upstream Qwen2.5-VL ROSS mask extraction method verbatim.
+    extract_hidden_with_masks = _OriginalQwen2_5ROSS.extract_hidden_with_masks
     config_class = Qwen3VLConfigROSS
 
     def __init__(self, config: Qwen3VLConfigROSS):
@@ -204,7 +239,7 @@ class Qwen3VLForConditionalGenerationROSS(Qwen3VLForConditionalGeneration, RossH
 
         last_hidden = outputs.hidden_states[-1]  # [B, L, C]
 
-        image_token_masks, action_future_masks = prepare_ross_masks(
+        image_token_masks, action_future_masks = _prepare_ross_masks(
             image_token_masks, action_future_masks
         )
 
