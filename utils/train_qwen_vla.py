@@ -48,6 +48,10 @@ try:  # registers the "npu" backend on Ascend; ImportError on CUDA-only hosts
     import torch_npu  # noqa: F401
 except ImportError:
     pass
+
+from drivevla_ross.npu import apply_npu_kernel_patches
+apply_npu_kernel_patches()
+
 import transformers
 from typing import Dict
 from collections import defaultdict
@@ -69,15 +73,14 @@ from transformers import (
     Qwen2_5_VLConfig,
     AutoTokenizer,
     AutoProcessor,
-
+    Trainer,
+    TrainerCallback,
 )
 
-from reference.transformers.src.transformers.models.qwen2_5_vl.modeling_qwen2_5_vl_ross import (
-    Qwen2_5_VLConfigROSS, 
+from drivevla_ross.qwen2_5_vl_ross import (
+    Qwen2_5_VLConfigROSS,
     Qwen2_5_VLForConditionalGenerationROSS,
 )
-
-from reference.transformers.src.transformers.trainer import Trainer, TrainerCallback
 
 
 
@@ -265,15 +268,11 @@ def setup_vla_model_and_tokenizer(model_args, training_args):
     tokenizer = AutoTokenizer.from_pretrained(model_args.model_name_or_path)
 
     if _family == "qwen3vl":
-        from reference.transformers.src.transformers.models.qwen3_vl.configuration_qwen3_vl import (
-            Qwen3VLConfig,
-        )
-        from reference.transformers.src.transformers.models.qwen3_vl.modeling_qwen3_vl_ross import (
+        from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLConfig
+        from transformers.models.qwen3_vl.processing_qwen3_vl import Qwen3VLProcessor
+        from drivevla_ross.qwen3_vl_ross import (
             Qwen3VLConfigROSS,
             Qwen3VLForConditionalGenerationROSS,
-        )
-        from reference.transformers.src.transformers.models.qwen3_vl.processing_qwen3_vl import (
-            Qwen3VLProcessor,
         )
 
         model_class = Qwen3VLForConditionalGenerationROSS
@@ -332,7 +331,7 @@ def setup_vla_model_and_tokenizer(model_args, training_args):
             trust_remote_code=True,
     )
     from diffusers import AutoencoderKL
-    from reference.transformers.src.transformers.models.qwen2_5_vl.modeling_ross.unet_2d_condition import UNet2DConditionModel   
+    from drivevla_ross.unet_2d_condition import UNet2DConditionModel
     model.vae = AutoencoderKL.from_pretrained(model_args.sd_model_path.replace("/unet", "/vae"), torch_dtype=model.dtype)
     model.vae.eval()
     model.vae.requires_grad_(False)
@@ -347,7 +346,7 @@ def setup_vla_model_and_tokenizer(model_args, training_args):
         model.denoiser.factor.zero_()
         model.denoiser.factor_a.zero_()
 
-    from reference.transformers.src.transformers.models.qwen2_5_vl import npu_fused_ops
+    from drivevla_ross import npu_fused_ops
     npu_fused_ops.probe_backward_support(int(os.environ.get("LOCAL_RANK", 0)))
     fused_blocks = npu_fused_ops.fuse_unet_group_norm_silu(model.denoiser.unet)
     rank0_print(f"[fused] backward support: {npu_fused_ops.backward_status()}")

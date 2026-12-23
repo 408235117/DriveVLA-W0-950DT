@@ -10,8 +10,6 @@ from typing import List, Dict, Any, Tuple
 import torch
 import torch.distributed as dist
 from torch.nn.utils.rnn import pad_sequence
-from transformers import LogitsProcessor, AutoConfig
-from transformers.configuration_utils import PretrainedConfig
 from tqdm import tqdm
 
 try:
@@ -19,6 +17,12 @@ try:
     _HAS_NPU = hasattr(torch, "npu") and torch.npu.is_available()
 except ImportError:
     _HAS_NPU = False
+
+from drivevla_ross.npu import apply_npu_kernel_patches
+apply_npu_kernel_patches()
+
+from transformers import LogitsProcessor, AutoConfig
+from transformers.configuration_utils import PretrainedConfig
 
 
 # Project root - dynamically get the project root directory
@@ -215,7 +219,7 @@ def resolve_backbone(qwen_hub: str):
                 family = "qwen3vl"
 
     if family == "qwen3vl":
-        from reference.transformers.src.transformers.models.qwen3_vl.modeling_qwen3_vl import (
+        from transformers.models.qwen3_vl.modeling_qwen3_vl import (
             Qwen3VLForConditionalGeneration,
         )
         # Exported checkpoints may omit the video processor config that the
