@@ -56,6 +56,14 @@ class RossStableDiffusionXOmni(nn.Module):
         self.mlp_a = nn.Sequential(*mlp_modules_a)
         self.factor_a = nn.Parameter(torch.tensor(0.), requires_grad=True)
 
+        # ``from_pretrained`` runs under transformers' no_init_weights context;
+        # custom MLPs are not in the base checkpoint, so explicitly zero them
+        # to avoid uninitialized memory and keep runs bitwise reproducible.
+        for module in (self.mlp, self.mlp_a):
+            for param in module.parameters():
+                with torch.no_grad():
+                    param.zero_()
+
         self.noise_scheduler = DDPMScheduler.from_pretrained(unet_path.replace("/unet", "/scheduler"))
 
     def forward(self, z, target, z_a=None):
