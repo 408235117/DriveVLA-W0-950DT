@@ -425,11 +425,11 @@ export ROSS_STEP_TIMING=1
 
 **FP32 确定性训练对比（竞品 vs Ascend）**
 
-配置：Qwen3-VL-2B，FP32（`--fp16 False --bf16 False --tf32 False`），`--deterministic True`，`seed=42`/`data_seed=42`，8 卡，MBS 1 / GA 1（global batch 8），`max_steps=1000`，warmup 10，lr `8e-5`。两个平台使用同一份 NAVSIM trainval pickle（103,288 条样本），均使用更新后的代码（`ec1f0ae`：`transformers==4.57.6` + `drivevla_ross`）。
+配置：Qwen3-VL-2B，FP32（`--fp16 False --bf16 False --tf32 False`），`--deterministic True`，`seed=42`/`data_seed=42`，8 卡，MBS 1 / GA 1（global batch 8），`max_steps=1000`，warmup 10，lr `8e-5`。两个平台使用同一份 NAVSIM trainval pickle（103,288 条样本）。
 
-按 `trainer_state.json` 中记录的每步 `loss` 对比（竞品 / Ascend，对应新代码运行 `navsim_1000step_fp32_det_transformers_ec1f0ae` 与 `fp32_det_2b_a53_1000_ec1f0ae`）：
+按 `trainer_state.json` 中记录的每步 `loss` 对比（竞品 / Ascend）：
 
-| step | logged loss 竞品 / Ascend |
+| step | 竞品 / Ascend |
 | ---: | ---: |
 | 1 | 21.3211 / 21.3211 |
 | 10 | 7.7641 / 7.7676 |
