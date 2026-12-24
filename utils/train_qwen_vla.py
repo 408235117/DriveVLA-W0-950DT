@@ -5,6 +5,7 @@ Combines Qwen-VL's multimodal capabilities with VLA action prediction
 """
 import os
 import sys
+import time
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_ROOT not in sys.path:
@@ -133,11 +134,23 @@ class RossTrainer(Trainer):
         self._acc_n = 0
 
     def training_step(self, model, inputs, num_items_in_batch=None):
+        t0 = time.perf_counter() if _STEP_TIMING else None
         loss = super().training_step(model, inputs, num_items_in_batch)
 
         # 累积 forward 写入的 _last_logs
         logs = getattr(model, "_last_logs", None)
         if logs:
+            if _STEP_TIMING:
+                _device_synchronize()
+                step_s = time.perf_counter() - t0
+                logs["step_time_s"] = step_s
+                logs["samples_per_s"] = (
+                    float(self.args.per_device_train_batch_size * self.args.world_size)
+                    / max(step_s, 1e-9)
+                )
+            ids = inputs.get("input_ids") if isinstance(inputs, dict) else None
+            if isinstance(ids, torch.Tensor) and ids.dim() >= 2:
+                logs["seq_len"] = float(ids.shape[-1])
             for k, v in logs.items():
                 try:
                     self._acc_sum[k] += float(v)
@@ -194,6 +207,16 @@ def _device_manual_seed_all(seed: int) -> None:
         torch.npu.manual_seed_all(seed)
     elif torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
+
+
+def _device_synchronize() -> None:
+    if hasattr(torch, "npu") and torch.npu.is_available():
+        torch.npu.synchronize()
+    elif torch.cuda.is_available():
+        torch.cuda.synchronize()
+
+
+_STEP_TIMING = os.getenv("ROSS_STEP_TIMING", "1") == "1"
 
 
 def set_reproducibility(seed: int, deterministic: bool = False) -> int:
