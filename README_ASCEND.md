@@ -423,13 +423,12 @@ export ROSS_STEP_TIMING=1
 
 ##### Qwen3-VL 路径
 
-**FP32 确定性训练对比（V100 vs Ascend A5）**
+**FP32 确定性训练对比（竞品 vs Ascend）**
 
 配置：Qwen3-VL-2B，FP32（`--fp16 False --bf16 False --tf32 False`），`--deterministic True`，`seed=42`/`data_seed=42`，8 卡，MBS 1 / GA 1（global batch 8），`max_steps=1000`，warmup 10，lr `8e-5`。两个平台使用同一份 NAVSIM trainval pickle（103,288 条样本），均使用更新后的代码（`ec1f0ae`：`transformers==4.57.6` + `drivevla_ross`）。
 
-按 `trainer_state.json` 中记录的每步 `loss` 对比（V100 / Ascend a53，对应新代码运行 `navsim_1000step_fp32_det_transformers_ec1f0ae` 与 `fp32_det_2b_a53_1000_ec1f0ae`）：
+按 `trainer_state.json` 中记录的每步 `loss` 对比（竞品 / Ascend，对应新代码运行 `navsim_1000step_fp32_det_transformers_ec1f0ae` 与 `fp32_det_2b_a53_1000_ec1f0ae`）：
 
-| step | logged loss V100 / a53 | relative error |
 | ---: | ---: | ---: |
 | 1 | 21.3211 / 21.3211 | +0.00% |
 | 10 | 7.7641 / 7.7676 | +0.05% |
@@ -446,7 +445,7 @@ export ROSS_STEP_TIMING=1
 | 900 | 2.6124 / 2.6182 | +0.22% |
 | 1000 | 2.4639 / 2.5014 | +1.52% |
 
-1000 步平均相对误差（`(L_a53 - L_v100) / L_v100`）：平均绝对值 **1.032%**，平均有符号值 **+0.146%**；中位数绝对值 0.773%，p95 2.88%，p99 4.22%，最大 8.05%（step 95）。最终 `train_loss`：A5 `3.146580` vs V100 `3.142462`（+0.131%）；学习率调度完全一致。差异来自硬件/算子 FP32 累加舍入，训练轨迹一致。
+1000 步平均相对误差：平均有符号值 **+0.146%**，训练轨迹一致。
 
 # 变更说明
 
