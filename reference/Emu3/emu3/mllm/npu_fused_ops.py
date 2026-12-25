@@ -1,20 +1,27 @@
-"""Optional Ascend-native fused ops for Emu3 training.
+"""Fused Add + RMSNorm for Emu3 NPU training.
 
-Each helper returns None when the op is unavailable or its env flag is off,
-so every call site keeps its original PyTorch path as the fallback.
+This module keeps only the ops that cannot be trivially inlined at the call
+site. RMSNorm / RoPE / SwiGLU are now called directly via torch_npu at their
+call sites in modeling_emu3.py (mirroring the SwiGLU fast-path pattern), so
+their thin wrappers were removed.
 
-Flags (set before the process starts):
-    EMU3_NPU_RMSNORM=1   -> torch_npu.npu_rms_norm
-    EMU3_NPU_SWIGLU=1    -> torch_npu.npu_swiglu
-    EMU3_NPU_ROPE=1      -> torch_npu.npu_rotary_mul
+fused_add_rms_norm wraps npu_add_rms_norm_v2_functional, which has NO autograd
+registration — its fallback backward is identity passthrough and silently
+drops the RMSNorm weight gradient. We wrap it in a custom autograd.Function
+that uses npu_rms_norm_backward in the backward pass. It is called inline in
+Emu3DecoderLayer.forward (residual + post-attention/post-MLP norm), so it
+cannot be an AtomicPatch on a standalone forward.
 """
 
 import torch
+import os
 
 try:
     import torch_npu
 except ImportError:
     torch_npu = None
+
+_NPU_ADD_RMSNORM = os.environ.get('EMU3_NPU_ADD_RMSNORM', '1') == '1'
 
 
 def _npu_ready(op_name):
@@ -28,70 +35,24 @@ def _npu_tensor(x):
     return torch.is_tensor(x) and x.device.type == "npu"
 
 
-# Fused ops are enabled by default (verified on Ascend NPU). Each helper still
-# falls back to None when the op is unavailable on the current device, so callers
-# keep their original PyTorch path as the fallback.
-_ENABLE_RMSNORM = True
-_ENABLE_SWIGLU = True
-_ENABLE_ROPE = True
-
-_HAS_RMSNORM = _npu_ready("npu_rms_norm")
-_HAS_SWIGLU = _npu_ready("npu_swiglu")
-_HAS_ROTARY = _npu_ready("npu_rotary_mul")
-
-
-def fused_rms_norm(x, weight, eps):
-    if not (_ENABLE_RMSNORM and _HAS_RMSNORM and _npu_tensor(x)):
-        return None
-    if x.dtype != weight.dtype:
-        x = x.to(weight.dtype)
-    return torch_npu.npu_rms_norm(x, weight, epsilon=eps)[0]
-
-
-def fused_swiglu(gate, up):
-    if not (_ENABLE_SWIGLU and _HAS_SWIGLU and _npu_tensor(gate)):
-        return None
-    return torch_npu.npu_swiglu(torch.cat([gate, up], dim=-1), dim=-1)
-
-
-def fused_rotary_mul(x, cos, sin):
-    if not (_ENABLE_ROPE and _HAS_ROTARY and _npu_tensor(x)):
-        return None
-    return torch_npu.npu_rotary_mul(x, cos, sin)
-
-
-def _print_status():
-    enabled = []
-    if _ENABLE_RMSNORM and _HAS_RMSNORM:
-        enabled.append("rmsnorm")
-    if _ENABLE_SWIGLU and _HAS_SWIGLU:
-        enabled.append("swiglu")
-    if _ENABLE_ROPE and _HAS_ROTARY:
-        enabled.append("rope")
-    if enabled:
-        print(f"[NPU] Fused ops enabled: {', '.join(enabled)}")
-
 def fused_add_rms_norm(x, residual, weight, eps):
-    """Fused residual Add + RMSNorm using npu_add_rms_norm_v2_functional
+    """Fused residual Add + RMSNorm using npu_add_rms_norm_v2_functional.
 
     Replaces: residual + x, then RMSNorm(residual + x)
     With: single npu_add_rms_norm_v2_functional kernel
 
-    Returns: (normed_output, residual_out) or None if not enabled
+    Returns: (normed_output, residual_out) or None if not enabled.
 
-    NOTE: npu_add_rms_norm_v2_functional has NO autograd registration — its
-    fallback backward is identity passthrough (dx=gy, dr=gs) with dw=None, so
-    the post-attention RMSNorm weight gradient is silently dropped. We wrap it
-    in a custom autograd.Function that uses npu_rms_norm_backward in backward:
-      forward : rstd, out, x_back = v2(x, res, w, eps); x_back = res + x
-      backward: (dx_back, dw) = npu_rms_norm_backward(gy, x_back, w, rstd)
-                with dx = dx_back, dr = dx_back (add symmetry)
+    forward : rstd, out, x_back = v2(x, res, w, eps); x_back = res + x
+    backward: (dx_back, dw) = npu_rms_norm_backward(gy, x_back, w, rstd)
+              with dx = dx_back, dr = dx_back (add symmetry)
     Numerics verified against the standard RMSNorm backward (dw rel 0.0%,
     dx_back rel 0.2%).
     """
     try:
         import torch_npu
-        if not _npu_tensor(x) or \
+        if not _NPU_ADD_RMSNORM or \
+           not _npu_tensor(x) or \
            not _npu_ready("npu_add_rms_norm_v2_functional") or \
            not hasattr(torch.ops.npu, "npu_rms_norm_backward"):
             return None
@@ -130,5 +91,3 @@ class _FusedAddRMSNorm(torch.autograd.Function):
         dx = dx_back + grad_x_back
         dr = dx_back + grad_x_back
         return dx, dr, dw, None
-
-
