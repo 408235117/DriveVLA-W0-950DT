@@ -1,52 +1,18 @@
-"""Fused chunked lm_head + cross-entropy custom autograd operator.
+"""Fused chunked lm_head + cross-entropy (1-pass online logsumexp + Liger backward).
 
-A drop-in replacement for ``chunked_lm_head_cross_entropy`` that cuts the number
-of lm_head matmuls per training step from ~3x to ~1.5x by:
-
-  * Forward: single-pass online logsumexp over the vocab dimension
-    (running-max + rescaled accumulator), instead of the original two-pass
-    "find-global-max-then-lse" scan. The first pass computes ``running_max``
-    purely for numerical stability of the exp(); its gradient w.r.t. the loss
-    is mathematically zero (max is a stop-gradient for the lse), so dropping it
-    is numerically faithful *and* removes ~1/3 of the lm_head matmuls.
-  * Backward: a hand-written ``backward`` that recomputes the per-chunk logits
-    exactly once (standard Liger-Kernel pattern), instead of letting autograd
-    recompute them *twice* (once for the max pass, once for the lse pass of the
-    two-pass forward) — i.e. autograd would otherwise redo the whole forward
-    scan in backward.
-
-Net: vocab is chunked (default 8192); peak intermediate stays [N, chunk]. Only
-``hidden_states`` (kept in its original 3-D [B,S,H] form, ~335 MiB at
-bs32/seq1280/H4096/bf16) + the scalar ``lse [N]`` are saved for backward — no
-full [N,V] logits (~13 GiB), and ``lm_head_weight`` is saved by reference only
-(it is a model parameter already resident in HBM, so this costs nothing extra).
-
-Shape handling: ``hidden_states`` is passed through UNMODIFIED (no flatten, no
-reshape) — it stays 3-D [B,S,H] (or 2-D [N,H]) exactly as received, so the
-backward gradient returned to its producer (fused RMSNorm) has the identical
-shape/contiguity, keeping the autograd edge clean under async NPU streams +
-ZeRO. Only the per-chunk logits are reshaped to 2-D [N, c] for vocab-dim ops.
-
-HBM regime: ~37 GiB free (58.79/96 GB used at bs32), so saving the small
-``hidden_states`` activation is strictly better than the reentrant-checkpoint
-recompute trade (which saves HBM by burning compute — the wrong trade in a
-compute-bound step).
-
-This is the verified baseline path (clean default). The unused online rewrite
-and save-logits HBM-for-compute trade were removed: they were never enabled in
-the clean launch scripts and added dead code/branches.
+Forward: single-pass online logsumexp over vocab chunks (running-max + rescaled
+accumulator), dropping the zero-gradient max pass of the two-pass reference.
+Backward: single recompute of per-chunk logits (Liger pattern) instead of
+autograd's double recompute. Never materialises full [N,V] logits; saves only
+hidden_states (3-D, unmodified) + scalar lse [N] for backward.
 """
 from __future__ import annotations
 
 import torch
 import torch.nn.functional as F
 
-# Fixed vocab chunk size (verified default in the clean launch scripts).
-# Larger chunks → fewer chunks → fewer per-chunk elementwise kernel launches
-# (amax/exp/sum/gather…), reclaiming host-dispatch idle in the CE region.
-# Each chunk materialises a transient [N, cs] fp32 intermediate, so the HBM cost
-# scales linearly with cs. Pure chunk-boundary re-grouping — numerically
-# identical across chunk sizes.
+# Fixed vocab chunk size. Larger → fewer per-chunk kernel launches; HBM cost
+# scales linearly with cs (transient [N, cs] fp32). Numerically identical across sizes.
 _DEFAULT_CHUNK_SIZE = 8192
 
 
@@ -59,21 +25,14 @@ def _resolve_chunk_size(V: int, chunk_size: int) -> int:
 class FusedChunkedLinearCrossEntropy(torch.autograd.Function):
     """lm_head (F.linear over vocab chunks) + cross-entropy, fused, 1-pass.
 
-    Forward computes ``loss = mean( logsumexp(logits[label]) - logits[label] )``
-    over valid (non-ignore) tokens, without ever materialising the full
-    ``[N, V]`` logits tensor.
-
-    Backward computes ``grad_hidden`` (and ``grad_weight`` if requested) via a
-    single recompute of the per-chunk logits (Liger-Kernel pattern), avoiding
-    the double-recompute that autograd performs on the two-pass reference impl.
+    Never materialises the full [N, V] logits tensor. Backward uses a single
+    recompute of per-chunk logits (Liger pattern).
     """
 
     @staticmethod
     def forward(ctx, hidden_states, lm_head_weight, labels,
                 chunk_size=_DEFAULT_CHUNK_SIZE, ignore_index=-100, weight=None):
-        # Keep hidden_states in its ORIGINAL shape (3-D or 2-D). Never flatten
-        # it — the autograd edge back to the fused RMSNorm producer must receive
-        # a gradient of identical shape/contiguity. F.linear handles 3-D natively.
+        # Keep hidden_states in its ORIGINAL shape; F.linear handles 3-D natively.
         orig_ndim = hidden_states.ndim
         if orig_ndim == 3:
             B, S, H = hidden_states.shape
@@ -84,42 +43,31 @@ class FusedChunkedLinearCrossEntropy(torch.autograd.Function):
         device = hidden_states.device
         cs = _resolve_chunk_size(V, chunk_size)
 
-        # --- Single-pass online logsumexp over vocab chunks ---
-        # running_max[m] = max_v logits[m,v]
-        # running_lse[m] = sum_v exp(logits[m,v] - running_max[m])
-        # final lse[m]    = log(running_lse[m]) + running_max[m]
-        # Accumulate in fp32 for numerical stability (the reference impl
-        # accumulates in bf16 — fp32 here is strictly more accurate, and HBM
-        # headroom makes the 2x lse tensor size a non-issue).
+        # Single-pass online logsumexp: lse[m] = log(sum_v exp(logits[m,v] - max)) + max
         running_max = torch.full((N,), float("-inf"), device=device, dtype=torch.float32)
         running_lse = torch.zeros((N,), device=device, dtype=torch.float32)
         label_logit = torch.zeros((N,), device=device, dtype=torch.float32)
 
         for i in range(0, V, cs):
-            chunk_w = lm_head_weight[i:i + cs]                       # [c, H]
-            chunk_l = F.linear(hidden_states, chunk_w)               # [B,S,c] or [N,c]
-            # flatten ONLY the logits (contiguous F.linear output, free view)
-            # for vocab-dim reductions — hidden_states is left untouched.
-            chunk_l = chunk_l.reshape(N, -1)                         # [N, c]
-            chunk_l_f = chunk_l.float()                               # [N, c] fp32
+            chunk_w = lm_head_weight[i:i + cs]
+            chunk_l = F.linear(hidden_states, chunk_w).reshape(N, -1)   # [N, c]
+            chunk_l_f = chunk_l.float()
 
-            chunk_max = chunk_l_f.amax(dim=-1)                        # [N]
+            chunk_max = chunk_l_f.amax(dim=-1)                          # [N]
             new_max = torch.maximum(running_max, chunk_max)
-            # rescale running accumulator to the new max, then add this chunk
             running_lse = (running_lse * torch.exp(running_max - new_max)
                           + torch.exp(chunk_l_f - new_max.unsqueeze(-1)).sum(dim=-1))
             running_max = new_max
 
-            # gather the logit at each token's label position, fully vectorised
-            # (no .any() host sync, no Python control-flow branch per chunk).
+            # gather logit at each token's label position (vectorised, no host sync)
             local_idx = labels - i
             valid = (local_idx >= 0) & (local_idx < cs)
             safe_idx = local_idx.clamp(min=0, max=cs - 1)
             gathered = chunk_l_f.gather(1, safe_idx.unsqueeze(-1)).squeeze(-1)
             label_logit = torch.where(valid, gathered, label_logit)
 
-        lse = running_lse.log() + running_max                          # [N] logsumexp
-        nll = lse - label_logit                                        # [N]
+        lse = running_lse.log() + running_max                            # [N]
+        nll = lse - label_logit                                          # [N]
 
         if weight is not None:
             w = weight[labels.clamp(min=0)]
@@ -134,11 +82,7 @@ class FusedChunkedLinearCrossEntropy(torch.autograd.Function):
             denom = n_valid.clamp(min=1).to(nll.dtype)
         loss = torch.where(mask, nll, torch.zeros_like(nll)).sum() / denom
 
-        # --- save for backward ---
-        # Save hidden_states in its ORIGINAL shape (3-D or 2-D) + lse (cheap
-        # [N] fp32). We do NOT save logits (would be [N,V] ~13 GiB).
-        # lm_head_weight is saved by reference (it is a parameter; not copied).
-        # Backward recomputes per-chunk logits.
+        # Save hidden_states (original shape) + lse; logits recomputed in backward.
         ctx.save_for_backward(hidden_states, lm_head_weight, labels, lse.detach())
         ctx.chunk_size = cs
         ctx.ignore_index = ignore_index
@@ -171,33 +115,21 @@ class FusedChunkedLinearCrossEntropy(torch.autograd.Function):
 
         go = grad_output / denom
 
-        # grad_hidden keeps the EXACT shape of hidden_states (3-D or 2-D) so the
-        # autograd edge back to the fused RMSNorm producer is shape-faithful.
         grad_hidden = torch.zeros_like(hidden_states) if hidden_states.requires_grad else None
         grad_weight = torch.zeros_like(lm_head_weight) if ctx.needs_weight_grad else None
 
-        # softmax = exp(logits - lse). Recompute logits per chunk, build
-        # grad_logits = (softmax - onehot) * scale, then accumulate
-        #   grad_hidden += grad_logits @ W_chunk   (via F.linear)
-        #   grad_W_chunk += grad_logits^T @ hidden
-        # NOTE: everything here is out-of-place (functional). In-place ops on
-        # autograd-graph tensors break NPU CANN's stream/version accounting under
-        # async exec + fused RMSNorm (manifests as aclnnRmsNormGrad "dy==nullptr").
-        # hidden_2d is a view of hidden_states (3-D) used only for the grad_W
-        # matmul, never modifying hidden_states itself.
+        # Recompute per-chunk logits, grad_logits = (softmax - onehot) * scale.
+        # All ops out-of-place: in-place on autograd tensors breaks NPU CANN
+        # stream/version accounting (aclnnRmsNormGrad "dy==nullptr").
         hidden_2d = hidden_states.reshape(N, H)
         arange = torch.arange(N, device=device)
         for i in range(0, V, cs):
-            chunk_w = lm_head_weight[i:i + cs]                        # [c, H] (cheap slice; needed for the grad matmuls below)
-            chunk_l = F.linear(hidden_states, chunk_w)                # [B,S,c] or [N,c]
-            chunk_l = chunk_l.reshape(N, -1)                          # [N, c]
+            chunk_w = lm_head_weight[i:i + cs]
+            chunk_l = F.linear(hidden_states, chunk_w).reshape(N, -1)   # [N, c]
             chunk_l_f = chunk_l.float()
-            softmax = torch.exp(chunk_l_f - lse.unsqueeze(-1))       # [N, c] (new tensor)
+            softmax = torch.exp(chunk_l_f - lse.unsqueeze(-1))         # [N, c]
 
-            # subtract one-hot at the label position, OUT-OF-PLACE: build a
-            # delta tensor (zeros everywhere except -1 at in-chunk label rows)
-            # and add it to softmax. Avoids in-place scatter on the autograd
-            # tensor that fused-RMSNorm backward is sensitive to.
+            # subtract one-hot at label position, out-of-place
             local_idx = labels - i
             valid = (local_idx >= 0) & (local_idx < cs)
             safe_idx = local_idx.clamp(min=0, max=cs - 1)
@@ -205,41 +137,26 @@ class FusedChunkedLinearCrossEntropy(torch.autograd.Function):
             delta[arange, safe_idx] = -valid.to(delta.dtype)
             softmax = softmax + delta
 
-            # per-token scale: grad_output/n_valid * class_weight * ignore-mask
             if weight is not None:
                 w_tok = weight[labels.clamp(min=0)]
                 w_tok = torch.where(labels == ignore_index, torch.zeros_like(w_tok), w_tok)
                 scale = go * w_tok.unsqueeze(-1) * mask.unsqueeze(-1).to(softmax.dtype)
             else:
                 scale = go * mask.unsqueeze(-1).to(softmax.dtype)
-            grad_logits = (softmax * scale).to(dtype)                # [N, c]
+            grad_logits = (softmax * scale).to(dtype)                  # [N, c]
 
-            # grad_hidden += grad_logits @ W_chunk  ->  [N, H]
-            # F.linear(grad_logits, W_chunk.t()) = grad_logits @ W_chunk.
-            # In-place add_ onto the pre-allocated grad_hidden keeps every chunk's
-            # accumulation on the SAME tensor/stream — avoiding the per-chunk
-            # tensor rebuilds that confused ZeRO's copy_stream bookkeeping
-            # (aclnnRmsNormGrad "dy==nullptr" was triggered by the stream churn
-            # of `grad_hidden = grad_hidden + ...` across 23 chunks).
+            # in-place add_ keeps accumulation on one tensor/stream (ZeRO-safe)
             if grad_hidden is not None:
-                gh_chunk = F.linear(grad_logits, chunk_w.t())        # [N, H]
-                gh_chunk = gh_chunk.reshape_as(grad_hidden)
+                gh_chunk = F.linear(grad_logits, chunk_w.t()).reshape_as(grad_hidden)
                 grad_hidden.add_(gh_chunk)
-            # grad_W_chunk += grad_logits^T @ hidden  ->  [c, H]
             if grad_weight is not None:
                 grad_weight[i:i + cs] = grad_logits.t() @ hidden_2d
 
-        # 6 return values correspond to the 6 forward inputs:
-        # (hidden_states, lm_head_weight, labels, chunk_size, ignore_index, weight)
         return (grad_hidden, grad_weight, None, None, None, None)
 
 
 def fused_chunked_linear_cross_entropy(hidden_states, lm_head_weight, labels,
                                        chunk_size=_DEFAULT_CHUNK_SIZE, ignore_index=-100, weight=None):
-    """Public entry: FusedChunkedLinearCrossEntropy.apply(...).
-
-    Verified baseline path (clean default). The unused online rewrite and
-    save-logits HBM-for-compute trade were removed.
-    """
+    """Public entry: FusedChunkedLinearCrossEntropy.apply(...)."""
     return FusedChunkedLinearCrossEntropy.apply(
         hidden_states, lm_head_weight, labels, chunk_size, ignore_index, weight)
