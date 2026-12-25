@@ -134,21 +134,13 @@ if _FUSED_GATEUP:
     print('[MLP] Candidate-1 fused gate/up (single MatMul + npu_swiglu, no Cat) enabled')
 # ===== End =====
 
-# ===== Fused QKV: merge q/k/v weights -> single MatMul (mm-count Cube-util gain) =====
-# Replaces: q=q_proj(x); k=k_proj(x); v=v_proj(x)   [3 small MatMul]
-# With:     W_qkv=cat([Wq,Wk,Wv],dim=0); qkv=F.linear(x,W_qkv); split q/k/v
-#           [1 big MatMul, no output Cat]. qkv==cat([q,k,v],dim=-1) exactly.
-# Same mechanism as candidate-1 (3 small mm -> 1 big mm raises Cube utilization),
-# NOT an overlapped-Cat elimination (that gives ~0 per profiling lesson §11.1).
-# Differentiable end-to-end: autograd splits grad_W_qkv back to Wq/Wk/Wv for free
-# (cat backward = slice = view, no copy). qkv_bias=False (Emu3-Stage1 verified),
-# so no bias to cat. Slices are .contiguous()-ed before the .view() (last-dim slice
-# of [B,S,6144] is non-contiguous -> .view would crash). Env flag to enable.
-# Microbench (bench_fused_qkv.py): +0.93ms/layer x32 = ~+0.46pp wall-clock.
+_NPU_RMSNORM = _os_ce.environ.get('EMU3_NPU_RMSNORM', '1') == '1'
+_NPU_ROPE = _os_ce.environ.get('EMU3_NPU_ROPE', '1') == '1'
+_NPU_SWIGLU = _os_ce.environ.get('EMU3_NPU_SWIGLU', '1') == '1'
 _FUSED_QKV = _os_ce.environ.get('EMU3_FUSED_QKV', '0') == '1'
 if _FUSED_QKV:
-    print('[ATTN] Fused QKV (single MatMul on cat([Wq,Wk,Wv]) -> split, no Cat) enabled')
-# ===== End =====
+    print('[ATTN] Fused QKV (single MatMul on cat([Wq,Wk,Wv]) -> split) enabled')
+_NPU_ADD_RMSNORM = _os_ce.environ.get('EMU3_NPU_ADD_RMSNORM', '1') == '1'
 
 # ===== Layer-wise selective recompute: skip checkpoint on last N layers =====
 # GC_SKIP_LAST_LAYERS=N: the last N decoder layers are NOT checkpointed
@@ -331,7 +323,13 @@ def chunked_lm_head_cross_entropy_fn(hidden_states, lm_head_weight, labels,
     if weight is not None:
         w = weight[labels.clamp(min=0)]; w = torch.where(labels == ignore_index, torch.zeros_like(w), w); nll = nll * w
     mask = labels != ignore_index
-    return nll[mask].mean() if mask.any() else nll.sum() * 0
+    if not mask.any():
+        return nll.sum() * 0
+    if weight is not None:
+        denom = w[mask].sum().clamp(min=1).to(nll.dtype)
+    else:
+        denom = mask.sum().clamp(min=1).to(nll.dtype)
+    return nll[mask].sum() / denom
 
 def chunked_lm_head_cross_entropy_selective(hidden_states, lm_head_weight, labels,
     chunk_size=8192, ignore_index=-100, weight=None):
@@ -423,7 +421,13 @@ def chunked_lm_head_cross_entropy(
         nll = nll * w
 
     mask = labels != ignore_index
-    return nll[mask].mean() if mask.any() else nll.sum() * 0
+    if not mask.any():
+        return nll.sum() * 0
+    if weight is not None:
+        denom = w[mask].sum().clamp(min=1).to(nll.dtype)
+    else:
+        denom = mask.sum().clamp(min=1).to(nll.dtype)
+    return nll[mask].sum() / denom
 import numpy as np
 
 from transformers.activations import ACT2FN
@@ -448,23 +452,26 @@ from transformers.utils import (
 from transformers.utils.import_utils import is_torch_fx_available
 from .configuration_emu3 import Emu3Config
 import torch_npu
-from .npu_fused_ops import fused_rms_norm, fused_swiglu, fused_rotary_mul, fused_add_rms_norm, _print_status as _npu_fused_print
-try:
-    _npu_fused_print()
-except Exception:
-    pass
+from .npu_fused_ops import fused_add_rms_norm
 
 
 if is_flash_attn_2_available():
     from flash_attn import flash_attn_func, flash_attn_varlen_func
     from flash_attn.bert_padding import index_first_axis, pad_input, unpad_input  # noqa
 
-# NPU Flash Attention: override flash_attn_func with npu_fusion_attention on NPU
+# NPU Flash Attention: override flash_attn_func with the native NPU backend on NPU.
+# transformers>=4.51 ships transformers.integrations.npu_flash_attention, which wraps
+# npu_fusion_attention (BSND layout + cached causal mask). On NPU, attn_implementation=
+# "flash_attention_2" routes here. On CUDA the import below is a no-op and the flash_attn
+# package version imported above (line 459) is used instead.
 try:
-    from .npu_flash_attention import npu_flash_attn_func, npu_flash_attn_varlen_func
-    flash_attn_func = npu_flash_attn_func
-    flash_attn_varlen_func = npu_flash_attn_varlen_func
-    print("[NPU] Using npu_fusion_attention for flash_attn_func")
+    from transformers.integrations.npu_flash_attention import (
+        npu_flash_attn_func as _npu_flash_attn_func,
+        npu_flash_attn_varlen_func as _npu_flash_attn_varlen_func,
+    )
+    flash_attn_func = _npu_flash_attn_func
+    flash_attn_varlen_func = _npu_flash_attn_varlen_func
+    print("[NPU] Using native transformers.integrations.npu_flash_attention for flash_attn_func")
 except ImportError:
     pass
 
@@ -525,9 +532,9 @@ class Emu3RMSNorm(nn.Module):
         self.variance_epsilon = eps
 
     def forward(self, hidden_states):
-        fused = fused_rms_norm(hidden_states, self.weight, self.variance_epsilon)
-        if fused is not None:
-            return fused
+        if _NPU_RMSNORM and torch_npu is not None and hasattr(torch_npu, "npu_rms_norm") and hidden_states.device.type == "npu":
+            return torch_npu.npu_rms_norm(hidden_states, self.weight, epsilon=self.variance_epsilon)[0]
+        # pure torch fallback
         input_dtype = hidden_states.dtype
         hidden_states = hidden_states.to(torch.float32)
         variance = hidden_states.pow(2).mean(-1, keepdim=True)
@@ -649,12 +656,12 @@ def apply_rotary_pos_emb(q, k, cos, sin, position_ids, unsqueeze_dim=1):
     """
     cos = cos[position_ids].unsqueeze(unsqueeze_dim)
     sin = sin[position_ids].unsqueeze(unsqueeze_dim)
-    q_embed = fused_rotary_mul(q, cos.to(q.dtype), sin.to(q.dtype))
-    if q_embed is None:
-        q_embed = (q * cos) + (rotate_half(q) * sin)
-    k_embed = fused_rotary_mul(k, cos.to(k.dtype), sin.to(k.dtype))
-    if k_embed is None:
-        k_embed = (k * cos) + (rotate_half(k) * sin)
+    if _NPU_ROPE and torch_npu is not None and hasattr(torch_npu, "npu_rotary_mul") and q.device.type == "npu":
+        return (torch_npu.npu_rotary_mul(q, cos.to(q.dtype), sin.to(q.dtype)),
+                torch_npu.npu_rotary_mul(k, cos.to(k.dtype), sin.to(k.dtype)))
+    # pure torch fallback
+    q_embed = (q * cos) + (rotate_half(q) * sin)
+    k_embed = (k * cos) + (rotate_half(k) * sin)
     return q_embed, k_embed
 
 
@@ -699,9 +706,8 @@ class Emu3MLP(nn.Module):
             else:
                 gate = self.gate_proj(x)
                 up = self.up_proj(x)
-                fused = fused_swiglu(gate, up)
-                if fused is not None:
-                    down_proj = self.down_proj(fused)
+                if _NPU_SWIGLU and torch_npu is not None and hasattr(torch_npu, "npu_swiglu") and gate.device.type == "npu":
+                    down_proj = self.down_proj(torch_npu.npu_swiglu(torch.cat([gate, up], dim=-1), dim=-1))
                 else:
                     down_proj = self.down_proj(self.act_fn(gate) * up)
 
@@ -938,9 +944,18 @@ class Emu3FlashAttention2(Emu3Attention):
 
         bsz, q_len, _ = hidden_states.size()
 
-        query_states = self.q_proj(hidden_states)
-        key_states = self.k_proj(hidden_states)
-        value_states = self.v_proj(hidden_states)
+        if _FUSED_QKV:
+            w_qkv = torch.cat([self.q_proj.weight, self.k_proj.weight, self.v_proj.weight], dim=0)
+            qkv = F.linear(hidden_states, w_qkv)
+            _hq = self.num_heads * self.head_dim
+            _hkv = self.num_key_value_heads * self.head_dim
+            query_states = qkv[..., :_hq].contiguous()
+            key_states = qkv[..., _hq:_hq + _hkv].contiguous()
+            value_states = qkv[..., _hq + _hkv:].contiguous()
+        else:
+            query_states = self.q_proj(hidden_states)
+            key_states = self.k_proj(hidden_states)
+            value_states = self.v_proj(hidden_states)
 
         # Flash attention requires the input to have the shape
         # batch_size x seq_length x head_dim x hidden_dim
@@ -1030,6 +1045,14 @@ class Emu3FlashAttention2(Emu3Attention):
         else:
             # TODO: Remove the `query_length != 1` check once Flash Attention for RoCm is bumped to 2.1. For details, please see the comment in Emu3FlashAttention2 __init__.
             causal = self.is_causal and query_length != 1
+
+        # NPU: native npu_flash_attn_func (npu_fusion_attention) does not support the
+        # varlen / unpad path (index_first_axis/pad_input come from the flash_attn
+        # package, which is absent on NPU). Training uses equal-length sequences with
+        # no real padding, so drop the (all-ones) 4D attention mask and rely on the
+        # built-in causal mask. This keeps the eager/sdpa padding path intact for CUDA.
+        if attention_mask is not None and query_states.device.type == "npu":
+            attention_mask = None
 
         # Contains at least one padding token in the sequence
         if attention_mask is not None:
@@ -1188,44 +1211,10 @@ class Emu3SdpaAttention(Emu3Attention):
         return attn_output, None, past_key_value
 
 
-class Emu3NpuFusionAttention(Emu3Attention):
-    """NPU-native FlashAttention via npu_flash_attn_func (npu_fusion_attention with causal mask + GQA + dtype fix)"""
-    def forward(self, hidden_states, attention_mask=None, position_ids=None, past_key_value=None, output_attentions=False, use_cache=False):
-        bsz, q_len, _ = hidden_states.size()
-        if _FUSED_QKV:
-            w_qkv = torch.cat([self.q_proj.weight, self.k_proj.weight, self.v_proj.weight], dim=0)
-            qkv = F.linear(hidden_states, w_qkv)
-            _hq = self.num_heads * self.head_dim
-            _hkv = self.num_key_value_heads * self.head_dim
-            # last-dim slices of [B,S,Hq+2Hkv] are non-contiguous -> .contiguous() before .view()
-            q = qkv[..., :_hq].contiguous()
-            k = qkv[..., _hq:_hq + _hkv].contiguous()
-            v = qkv[..., _hq + _hkv:].contiguous()
-        else:
-            q = self.q_proj(hidden_states)
-            k = self.k_proj(hidden_states)
-            v = self.v_proj(hidden_states)
-        q = q.view(bsz, q_len, self.num_heads, self.head_dim)
-        k = k.view(bsz, q_len, self.num_key_value_heads, self.head_dim)
-        v = v.view(bsz, q_len, self.num_key_value_heads, self.head_dim)
-        kv_len = k.shape[1]
-        cos, sin = self.rotary_emb(v, seq_len=kv_len)
-        q, k = apply_rotary_pos_emb(q, k, cos.to(q.dtype), sin.to(k.dtype), position_ids)
-        scale = 1.0 / (self.head_dim ** 0.5)
-        attn_output = npu_flash_attn_func(
-            q, k, v,
-            dropout_p=self.attention_dropout if self.training else 0.0,
-            softmax_scale=scale, causal=True)
-        attn_output = attn_output.reshape(bsz, q_len, self.hidden_size)
-        attn_output = self.o_proj(attn_output)
-        return attn_output, None, past_key_value
-
-
 EMU3_ATTENTION_CLASSES = {
     "eager": Emu3Attention,
     "flash_attention_2": Emu3FlashAttention2,
     "sdpa": Emu3SdpaAttention,
-    "npu_fusion": Emu3NpuFusionAttention,
 }
 
 

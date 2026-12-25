@@ -128,15 +128,11 @@ class FusedChunkedLinearCrossEntropy(torch.autograd.Function):
 
         mask = labels != ignore_index
         n_valid = mask.sum()
-        # Static-shape masked sum: the pre-fix boolean indexing lowered to
-        # aclnnNonzeroV2, whose dynamic output size forces a host sync —
-        # prof_54 api_statistic shows one call blocking the host for 1.69s
-        # (device kernel: 8.9us), draining the queue and opening a ~30ms
-        # 8-rank bubble between the forward tail and backward entry.
-        # torch.where computes the identical sum with static shapes, and —
-        # unlike nll*mask — cannot propagate a non-finite nll at an ignored
-        # position into the loss.
-        loss = torch.where(mask, nll, torch.zeros_like(nll)).sum() / n_valid.clamp(min=1).to(nll.dtype)
+        if weight is not None:
+            denom = torch.where(mask, w, torch.zeros_like(w)).sum().clamp(min=1).to(nll.dtype)
+        else:
+            denom = n_valid.clamp(min=1).to(nll.dtype)
+        loss = torch.where(mask, nll, torch.zeros_like(nll)).sum() / denom
 
         # --- save for backward ---
         # Save hidden_states in its ORIGINAL shape (3-D or 2-D) + lse (cheap
@@ -146,7 +142,7 @@ class FusedChunkedLinearCrossEntropy(torch.autograd.Function):
         ctx.save_for_backward(hidden_states, lm_head_weight, labels, lse.detach())
         ctx.chunk_size = cs
         ctx.ignore_index = ignore_index
-        ctx.n_valid = n_valid.detach()
+        ctx.denom = denom.detach()
         ctx.V = V
         ctx.orig_ndim = orig_ndim
         ctx.needs_weight_grad = lm_head_weight.requires_grad
@@ -159,11 +155,7 @@ class FusedChunkedLinearCrossEntropy(torch.autograd.Function):
         hidden_states, lm_head_weight, labels, lse = ctx.saved_tensors
         cs = ctx.chunk_size
         ignore_index = ctx.ignore_index
-        # n_valid stays a 0-dim tensor: pulling it to host (int(...item()))
-        # is a sync of the same family as the nonzero removed in forward.
-        # The division below broadcasts; fp32/int64 promotion reproduces the
-        # original scalar division exactly (n_valid < 2^24 is exact in fp32).
-        n_valid = ctx.n_valid
+        denom = ctx.denom
         V = ctx.V
         mask = ctx.mask
         weight = ctx.save_weight
@@ -177,9 +169,7 @@ class FusedChunkedLinearCrossEntropy(torch.autograd.Function):
         else:
             N, H = hidden_states.shape
 
-        # grad w.r.t. each valid token's loss is grad_output / n_valid (mean
-        # over valid tokens). Ignored tokens contribute zero gradient.
-        go = grad_output / n_valid.clamp(min=1)                            # 0-dim tensor, no host sync
+        go = grad_output / denom
 
         # grad_hidden keeps the EXACT shape of hidden_states (3-D or 2-D) so the
         # autograd edge back to the fused RMSNorm producer is shape-faithful.
