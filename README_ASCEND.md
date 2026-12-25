@@ -168,14 +168,14 @@ export VLA_PATH_REPLACEMENTS="/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei/data
 
 所有训练超参与路径均可通过环境变量覆盖（默认值见 `scripts/scripts_train/train_base_ar_withou_moe.sh`）。首次部署需先按实际环境覆盖模型/数据路径。
 
-训练脚本按用途分为两个，**配置互斥，不要在同一个 run 里混用**：
+训练脚本 `scripts/scripts_train/train_base_ar_withou_moe.sh` 通过 `LOSS_EVAL` 开关切换两条路径：
 
-| 脚本 | 用途 | 关键配置 |
+| `LOSS_EVAL` | 路径 | 关键配置 |
 |---|---|---|
-| `scripts/scripts_train/train_base_ar_withou_moe.sh` | 性能训练（正式训练 / 测吞吐） | bf16、`flash_attention_2`、zero2_noffload、bs32、融合算子全开、性能 env 全开 |
-| `scripts/scripts_train/train_emu3_align_fp32.sh` | loss 精度对齐（NPU vs GPU 数值核对） | fp32、`sdpa`、zero3_offload、bs1、融合算子全关、确定性 env 全开 |
+| `0`（默认）| 融合算子路径 | bf16、`flash_attention_2`、zero2_noffload、bs32、融合算子全开、性能 env 全开 |
+| `1` | 纯 PyTorch 路径 | fp32、`sdpa`、zero3_offload、bs1、融合算子全关、确定性 env 全开 |
 
-> 性能组追求吞吐与 HBM 上限，会打开所有影响数值的优化；精度组追求数值正确性与可复现性，会关掉这些优化。两者各自的实测结果见 [训练结果展示](#训练结果展示)。
+> 两者均可做精度对齐（init loss 逐位一致），仅前向/反向实现方式不同。融合算子路径用 NPU 原生算子，纯 PyTorch 路径走 torch 原生实现。两者各自的实测结果见 [训练结果展示](#训练结果展示)。
 
 > ⚠️ 路径覆盖：脚本默认路径写死在 `/mnt/nvme0n1p1/yingyan.li/...`，部署时必须通过环境变量指向实际位置：
 > ```bash
@@ -221,13 +221,19 @@ MAX_STEPS=20 LOGGING_STEPS=1 RUN_INFERENCE=0 \
 
 > 单步耗时以训练进度条的稳态 `s/it` 为准，不要用 `train_steps_per_second`（含 DeepSpeed init 与 dataloader 预热的总均值）。摸 HBM 上限时须关 expandable_segments：`export PYTORCH_NPU_ALLOC_CONF=`（空值＝关闭）。
 
-- 单机 8 卡 loss 精度对齐（数值核对，50 步，fp32 + sdpa + 融合算子全关）：
+- 单机 8 卡 loss 精度对齐（纯 PyTorch 路径，50 步，fp32 + sdpa + 融合算子全关 + 确定性）：
 
 ```bash
-bash scripts/scripts_train/train_emu3_align_fp32.sh
+LOSS_EVAL=1 bash scripts/scripts_train/train_base_ar_withou_moe.sh
 ```
 
-> 该脚本固定 fp32 / sdpa / zero3_offload / bs1 / warmup=10 / `--deterministic`，并关闭全部融合算子与影响数值的性能 env，用于与 GPU 侧同配置对比逐步 loss。路径取仓库内 `pretrained_models/`、`configs/`、`data/`，需先按上文准备好权重与数据。
+> `LOSS_EVAL=1` 切换到纯 PyTorch 路径：fp32 / sdpa / zero3_offload / bs1 / warmup=10 / `--deterministic`，并关闭全部融合算子与影响数值的性能 env，用于与 GPU 侧同配置对比逐步 loss。竞品不支持 zero2，故精度对齐默认用 `zero3_offload`。
+
+- 单机 8 卡融合算子路径精度对齐（融合算子全开 + 确定性 env，验证融合算子数学正确性）：
+
+```bash
+LOSS_EVAL=0 DETERMINISTIC=True bash scripts/scripts_train/train_base_ar_withou_moe.sh
+```
 
 - 双机 16 卡训练（每机 8 卡）：
 
@@ -311,7 +317,7 @@ BATCH_SIZE=4 GC_SKIP_LAST_LAYERS=8 MAX_STEPS=4 RUN_INFERENCE=0 \
 
 #### loss 精度对齐
 
-配置：fp32、`sdpa`、zero3_offload、bs1、warmup=10、50 步、seed=42，融合算子全关、确定性 env 全开（脚本 `train_emu3_align_fp32.sh`）。两侧超参完全一致，仅机型固有项不同。
+配置：fp32、`sdpa`、zero3_offload、bs1、warmup=10、50 步、seed=42，融合算子全关、确定性 env 全开（`LOSS_EVAL=1 bash scripts/scripts_train/train_base_ar_withou_moe.sh`）。两侧超参完全一致，仅机型固有项不同。
 
 **表 6** 50 步 loss 对比
 
@@ -335,7 +341,7 @@ BATCH_SIZE=4 GC_SKIP_LAST_LAYERS=8 MAX_STEPS=4 RUN_INFERENCE=0 \
 
 ### 变更
 
-- 2026.12.24: Emu3 NPU 使能路径改为「transformers 原生路由 + 调用点内联 torch_npu」；新增 loss 精度对齐脚本 `train_emu3_align_fp32.sh`，训练脚本拆分为性能 / 精度两个互斥配置。
+- 2026.12.24: Emu3 NPU 使能路径改为「transformers 原生路由 + 调用点内联 torch_npu」；训练脚本通过 `LOSS_EVAL` 开关切换融合算子路径（0，默认）/ 纯 PyTorch 路径（1）。
 
   | 问题 | 解决方案 | 状态 |
   |---|---|---|
