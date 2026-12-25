@@ -46,9 +46,9 @@
   显式导出融合算子与性能 env 开关, 新增 `BF16`/`FP16`/`DETERMINISTIC`/`LOG_DATA_HASH`/
   `LOGGING_STEPS`/`SAVE_STRATEGY`/`REPORT_TO`/`EMPTY_CACHE_STEPS` 等可覆盖项;
   `PYTORCH_NPU_ALLOC_CONF` 改用 `${VAR-默认}`, 使「空值=关闭 expandable_segments」生效。
-- `train_emu3_align_fp32.sh`(新增, loss 精度对齐): fp32 / sdpa / zero3_offload / bs1 /
-  warmup=10 / 50 步 / `--deterministic` / 融合算子全关 / 确定性 env 全开, 用于与 GPU 侧对比逐步 loss。
-  与性能脚本配置互斥, 不可混用同一个 run。
+- `train_base_ar_withou_moe.sh` 新增 `LOSS_EVAL` 开关: 0=融合算子路径(bf16/fa2/融合全开, 默认),
+  1=纯 PyTorch 路径(fp32/sdpa/zero3_offload/bs1/融合全关/确定性 env)。两者均可做精度对齐,
+  仅前向/反向实现方式不同。原 `train_emu3_align_fp32.sh` 已合并删除。
 
 ### 验证 (8×Ascend 950DT, 96GB/卡, CANN 9.2.0, torch_npu 2.14.0)
 
