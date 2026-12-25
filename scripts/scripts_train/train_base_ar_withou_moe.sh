@@ -110,11 +110,6 @@ export EMU3_NPU_ROPE=${EMU3_NPU_ROPE:-1}               # npu_rotary_mul
 export EMU3_NPU_ADD_RMSNORM=${EMU3_NPU_ADD_RMSNORM:-1} # npu_add_rms_norm_v2_functional
 export EMU3_FUSED_CE=${EMU3_FUSED_CE:-1}               # 分块交叉熵 (1-pass logsumexp)
 export EMU3_FUSED_GATEUP=${EMU3_FUSED_GATEUP:-1}       # 合并 gate/up 单 MatMul
-# 以下默认关闭: 未实测有收益或 HBM 代价过大
-export EMU3_FUSED_QKV=${EMU3_FUSED_QKV:-0}             # 与 BSH 路径互斥, 默认走 3 投影
-export EMU3_SAVE_QKV=${EMU3_SAVE_QKV:-0}               # bs32 下 HBM 余量不足, 开了会 OOM
-export EMU3_SAVE_DOWN=${EMU3_SAVE_DOWN:-0}             # +10.8GB, 摸高场景不开
-export EMU3_FUSED_RESIDUAL_CHAIN=${EMU3_FUSED_RESIDUAL_CHAIN:-0}  # 实测负收益 (~450us/次)
 
 # ==================== NPU 性能训练 env (默认开启) ====================
 # 注: 这些 env 会影响数值一致性。做 NPU vs GPU 精度对齐时不要用本脚本,
