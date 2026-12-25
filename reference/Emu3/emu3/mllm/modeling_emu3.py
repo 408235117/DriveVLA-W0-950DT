@@ -33,53 +33,30 @@ from torch import nn
 from torch.nn import BCEWithLogitsLoss, CrossEntropyLoss, MSELoss
 
 
-# ===== Fused chunked lm_head + CE: 1-pass online logsumexp + Liger backward =====
-# Cuts lm_head matmuls per step ~3x -> ~1.5x: drops the redundant forward
-# max-pass (max is a stop-gradient for the lse, so pass 1 contributes zero loss
-# gradient yet still burns a full vocab scan) AND replaces autograd's
-# double-recompute backward with a single Liger-style recompute. Direct MFU
-# win on a compute-bound step (step is 98.6% compute, comm fully overlapped).
-# HBM-neutral: saves only hidden_states [N,H] (~335 MiB) + lse [N] (fp32),
-# never materialises the full [N,V] logits (~13 GiB). Accumulates lse in fp32
-# (strictly more accurate than the bf16 reference). Env flag to enable.
+# Fused chunked lm_head + CE: 1-pass online logsumexp + Liger backward.
+# Drops the redundant max-pass forward and double-recompute backward; never
+# materialises the full [N,V] logits. Accumulates lse in fp32. Env flag _FUSED_CE.
 _FUSED_CE = os.environ.get('EMU3_FUSED_CE', '1') == '1'
 if _FUSED_CE:
     from emu3.mllm.fused_chunked_ce import fused_chunked_linear_cross_entropy
     print('[CE] Fused chunked linear cross-entropy enabled (1-pass online lse + Liger backward)')
-# ===== End =====
 
-# ===== Candidate-1: merge gate/up weights -> single MatMul + npu_swiglu (no Cat) =====
-# Replaces: gate=gate_proj(x); up=up_proj(x); fused_swiglu(gate,up)
-#           (= npu_swiglu(cat([gate,up],dim=-1)))   [2 MatMul + Cat + SwiGlu]
-# With:     W_fused=cat([W_gate,W_up],dim=0); gu=F.linear(x,W_fused); npu_swiglu(gu)
-#           [1 big MatMul + SwiGlu, no Cat]. gu == cat([gate,up],dim=-1) exactly, so
-#           npu_swiglu semantics (A=front=gate, B=back=up) are preserved.
-# Differentiable end-to-end: autograd splits grad_W_fused back to W_gate/W_up for free
-# (cat backward = slice = view, no copy). W_fused saved for backward (235MB/layer, 7.5GB
-# total — within 30GB free). Merge happens once per forward per layer (cat of params).
-# Note: per real-shape microbench (bench_fused_mlp.py) this is faster fwd+bwd at N=40960
-# but the wall-clock gain in real training is uncertain (Cat may be overlapped per the
-# profiling lesson); the env flag lets the smoke test decide. Pure PyTorch, no cannbot.
+# Fused gate/up: merge [W_gate; W_up] into one MatMul then npu_swiglu (no Cat).
+# Differentiable — autograd splits grad back to the two params for free. Env flag _FUSED_GATEUP.
 _FUSED_GATEUP = os.environ.get('EMU3_FUSED_GATEUP', '1') == '1'
 if _FUSED_GATEUP:
     print('[MLP] Candidate-1 fused gate/up (single MatMul + npu_swiglu, no Cat) enabled')
-# ===== End =====
 
 _NPU_RMSNORM = os.environ.get('EMU3_NPU_RMSNORM', '1') == '1'
 _NPU_ROPE = os.environ.get('EMU3_NPU_ROPE', '1') == '1'
 _NPU_SWIGLU = os.environ.get('EMU3_NPU_SWIGLU', '1') == '1'
 _NPU_ADD_RMSNORM = os.environ.get('EMU3_NPU_ADD_RMSNORM', '1') == '1'
 
-# ===== Layer-wise selective recompute: skip checkpoint on last N layers =====
-# GC_SKIP_LAST_LAYERS=N: the last N decoder layers are NOT checkpointed
-# (activations kept, no recompute); the rest still use full-layer GC.
-# Default 0 = all layers recompute (current behavior). Trades HBM for MFU.
-# Last-N chosen over first-N: later-layer activations are held for a shorter
-# time (backward reaches them first), so peak HBM stays lower.
+# Layer-wise selective recompute: GC_SKIP_LAST_LAYERS=N keeps the last N layers
+# un-checkpointed (trade HBM for MFU). Last-N: backward reaches them first, so peak HBM stays lower.
 _GC_SKIP_LAST = int(os.environ.get('GC_SKIP_LAST_LAYERS', '0'))
 if _GC_SKIP_LAST > 0:
     print(f'[GC] Layer-wise selective recompute: skipping checkpoint on last {_GC_SKIP_LAST} layers')
-# ===== End =====
 
 def chunked_lm_head_cross_entropy(
     hidden_states: torch.Tensor,
