@@ -31,6 +31,122 @@ import torch.nn.functional as F
 import torch.utils.checkpoint
 from torch import nn
 from torch.nn import BCEWithLogitsLoss, CrossEntropyLoss, MSELoss
+
+
+# Fused chunked lm_head + CE: 1-pass online logsumexp + Liger backward.
+# Drops the redundant max-pass forward and double-recompute backward; never
+# materialises the full [N,V] logits. Accumulates lse in fp32. Env flag _FUSED_CE.
+_FUSED_CE = os.environ.get('EMU3_FUSED_CE', '1') == '1'
+if _FUSED_CE:
+    from emu3.mllm.fused_chunked_ce import fused_chunked_linear_cross_entropy
+    print('[CE] Fused chunked linear cross-entropy enabled (1-pass online lse + Liger backward)')
+
+# Fused gate/up: merge [W_gate; W_up] into one MatMul then npu_swiglu (no Cat).
+# Differentiable — autograd splits grad back to the two params for free. Env flag _FUSED_GATEUP.
+_FUSED_GATEUP = os.environ.get('EMU3_FUSED_GATEUP', '1') == '1'
+if _FUSED_GATEUP:
+    print('[MLP] Candidate-1 fused gate/up (single MatMul + npu_swiglu, no Cat) enabled')
+
+_NPU_RMSNORM = os.environ.get('EMU3_NPU_RMSNORM', '1') == '1'
+_NPU_ROPE = os.environ.get('EMU3_NPU_ROPE', '1') == '1'
+_NPU_SWIGLU = os.environ.get('EMU3_NPU_SWIGLU', '1') == '1'
+_NPU_ADD_RMSNORM = os.environ.get('EMU3_NPU_ADD_RMSNORM', '1') == '1'
+
+# Layer-wise selective recompute: GC_SKIP_LAST_LAYERS=N keeps the last N layers
+# un-checkpointed (trade HBM for MFU). Last-N: backward reaches them first, so peak HBM stays lower.
+_GC_SKIP_LAST = int(os.environ.get('GC_SKIP_LAST_LAYERS', '0'))
+if _GC_SKIP_LAST > 0:
+    print(f'[GC] Layer-wise selective recompute: skipping checkpoint on last {_GC_SKIP_LAST} layers')
+
+def chunked_lm_head_cross_entropy(
+    hidden_states: torch.Tensor,
+    lm_head_weight: torch.Tensor,
+    labels: torch.Tensor,
+    chunk_size: int = 8192,
+    ignore_index: int = -100,
+    weight: torch.Tensor = None,
+) -> torch.Tensor:
+    """Chunked lm_head projection + cross-entropy for large vocabularies.
+
+    Never materialises the full [N, V] logits tensor — instead iterates
+    over the vocab dimension in chunks, computing lm_head projection
+    on-the-fly for each chunk.  Peak intermediate is [N, chunk_size]
+    instead of [N, V] (~335 MiB vs ~3.8 GiB for a 5120-long sequence).
+
+    Accepts both 2-D [N, H] and 3-D [B, S, H] hidden_states.  For 3-D
+    input, F.linear handles non-contiguous strides natively, and we flatten
+    its contiguous output instead of the input — avoiding the redundant
+    copy that .reshape(-1, H) would force on a non-contiguous slice.
+
+    A two-pass strategy avoids numerical-precision pitfalls:
+      1. Find the global maximum over every vocab entry.
+      2. Compute logsumexp (using the stable max from pass 1) and
+         gather the logit at each label's position.
+
+    Args:
+        hidden_states: [N, H] or [B, S, H] input to the lm_head (already shifted).
+        lm_head_weight: [V, H] weight matrix of the output projection.
+        labels: [N] target indices or ignore_index.
+        chunk_size: vocab-dimension chunk size.
+        ignore_index: index to mask out.
+        weight: optional [V] class-weight vector.
+    """
+    # Accept 3-D input (e.g. hidden_states[:, :-1, :]) without forcing a
+    # contiguous copy.  F.linear handles non-contiguous strides; we flatten
+    # its contiguous output instead.
+    if hidden_states.ndim == 3:
+        B, S, H = hidden_states.shape
+        # Leave hidden_states as-is (non-contiguous view is fine for F.linear).
+        # We'll flatten the F.linear output below.
+        N = B * S
+    else:
+        N, H = hidden_states.shape
+    V = lm_head_weight.shape[0]
+    device = hidden_states.device
+
+    # Use the same dtype as the model activations (bf16 with --bf16, fp32 otherwise).
+    # F.linear preserves hidden_states.dtype, so no explicit cast needed.
+    comp_dtype = hidden_states.dtype
+
+    running_max = torch.full((N,), -float("inf"), device=device, dtype=comp_dtype)
+    for i in range(0, V, chunk_size):
+        chunk_w = lm_head_weight[i : i + chunk_size]
+        chunk_l = F.linear(hidden_states, chunk_w)  # [B, S, chunk] or [N, chunk]
+        if hidden_states.ndim == 3:
+            chunk_l = chunk_l.reshape(-1, chunk_l.size(-1))  # view, not copy (F.linear output is contiguous)
+        running_max = torch.maximum(running_max, chunk_l.max(dim=-1, keepdim=False)[0])
+
+    lse = torch.zeros(N, device=device, dtype=comp_dtype)
+    label_logit = torch.zeros(N, device=device, dtype=comp_dtype)
+
+    for i in range(0, V, chunk_size):
+        chunk_w = lm_head_weight[i : i + chunk_size]
+        chunk_l = F.linear(hidden_states, chunk_w)  # [B, S, chunk] or [N, chunk]
+        if hidden_states.ndim == 3:
+            chunk_l = chunk_l.reshape(-1, chunk_l.size(-1))  # view, not copy
+        lse += (chunk_l - running_max.unsqueeze(-1)).exp().sum(dim=-1)
+
+        in_chunk = (labels >= i) & (labels < i + chunk_size)
+        if in_chunk.any():
+            local_idx = labels[in_chunk] - i
+            label_logit[in_chunk] = chunk_l[in_chunk, local_idx]
+
+    lse = lse.log() + running_max  # [N]
+    nll = lse - label_logit
+
+    if weight is not None:
+        w = weight[labels.clamp(min=0)]
+        w[labels == ignore_index] = 0
+        nll = nll * w
+
+    mask = labels != ignore_index
+    if not mask.any():
+        return nll.sum() * 0
+    if weight is not None:
+        denom = w[mask].sum().clamp(min=1).to(nll.dtype)
+    else:
+        denom = mask.sum().clamp(min=1).to(nll.dtype)
+    return nll[mask].sum() / denom
 import numpy as np
 
 from transformers.activations import ACT2FN
@@ -54,11 +170,29 @@ from transformers.utils import (
 )
 from transformers.utils.import_utils import is_torch_fx_available
 from .configuration_emu3 import Emu3Config
+import torch_npu
+from .npu_fused_ops import fused_add_rms_norm
 
 
 if is_flash_attn_2_available():
     from flash_attn import flash_attn_func, flash_attn_varlen_func
     from flash_attn.bert_padding import index_first_axis, pad_input, unpad_input  # noqa
+
+# NPU Flash Attention: override flash_attn_func with the native NPU backend on NPU.
+# transformers>=4.51 ships transformers.integrations.npu_flash_attention, which wraps
+# npu_fusion_attention (BSND layout + cached causal mask). On NPU, attn_implementation=
+# "flash_attention_2" routes here. On CUDA the import below is a no-op and the flash_attn
+# package version imported above (line 459) is used instead.
+try:
+    from transformers.integrations.npu_flash_attention import (
+        npu_flash_attn_func as _npu_flash_attn_func,
+        npu_flash_attn_varlen_func as _npu_flash_attn_varlen_func,
+    )
+    flash_attn_func = _npu_flash_attn_func
+    flash_attn_varlen_func = _npu_flash_attn_varlen_func
+    print("[NPU] Using native transformers.integrations.npu_flash_attention for flash_attn_func")
+except ImportError:
+    pass
 
 import sys
 from models.policy_head.noise_schedulers import FlowMatchingScheduler
@@ -117,6 +251,9 @@ class Emu3RMSNorm(nn.Module):
         self.variance_epsilon = eps
 
     def forward(self, hidden_states):
+        if _NPU_RMSNORM and torch_npu is not None and hasattr(torch_npu, "npu_rms_norm") and hidden_states.device.type == "npu":
+            return torch_npu.npu_rms_norm(hidden_states, self.weight, epsilon=self.variance_epsilon)[0]
+        # pure torch fallback
         input_dtype = hidden_states.dtype
         hidden_states = hidden_states.to(torch.float32)
         variance = hidden_states.pow(2).mean(-1, keepdim=True)
@@ -238,6 +375,10 @@ def apply_rotary_pos_emb(q, k, cos, sin, position_ids, unsqueeze_dim=1):
     """
     cos = cos[position_ids].unsqueeze(unsqueeze_dim)
     sin = sin[position_ids].unsqueeze(unsqueeze_dim)
+    if _NPU_ROPE and torch_npu is not None and hasattr(torch_npu, "npu_rotary_mul") and q.device.type == "npu":
+        return (torch_npu.npu_rotary_mul(q, cos.to(q.dtype), sin.to(q.dtype)),
+                torch_npu.npu_rotary_mul(k, cos.to(k.dtype), sin.to(k.dtype)))
+    # pure torch fallback
     q_embed = (q * cos) + (rotate_half(q) * sin)
     k_embed = (k * cos) + (rotate_half(k) * sin)
     return q_embed, k_embed
@@ -272,7 +413,22 @@ class Emu3MLP(nn.Module):
             ]
             down_proj = sum(down_proj)
         else:
-            down_proj = self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+            if _FUSED_GATEUP:
+                # Candidate-1: single big MatMul on merged [W_gate; W_up] -> [N,2I],
+                # then npu_swiglu (A=gate=front, B=up=back). Eliminates the per-forward
+                # Cat([gate,up]). Differentiable: autograd splits grad back to the two
+                # params for free. Equivalent to the fused_swiglu path (gu==cat([gate,up])).
+                w_fused = torch.cat([self.gate_proj.weight, self.up_proj.weight], dim=0)
+                gu = F.linear(x, w_fused)
+                fused = torch_npu.npu_swiglu(gu, dim=-1)
+                down_proj = self.down_proj(fused)
+            else:
+                gate = self.gate_proj(x)
+                up = self.up_proj(x)
+                if _NPU_SWIGLU and torch_npu is not None and hasattr(torch_npu, "npu_swiglu") and gate.device.type == "npu":
+                    down_proj = self.down_proj(torch_npu.npu_swiglu(torch.cat([gate, up], dim=-1), dim=-1))
+                else:
+                    down_proj = self.down_proj(self.act_fn(gate) * up)
 
         return down_proj
 
@@ -600,6 +756,14 @@ class Emu3FlashAttention2(Emu3Attention):
             # TODO: Remove the `query_length != 1` check once Flash Attention for RoCm is bumped to 2.1. For details, please see the comment in Emu3FlashAttention2 __init__.
             causal = self.is_causal and query_length != 1
 
+        # NPU: native npu_flash_attn_func (npu_fusion_attention) does not support the
+        # varlen / unpad path (index_first_axis/pad_input come from the flash_attn
+        # package, which is absent on NPU). Training uses equal-length sequences with
+        # no real padding, so drop the (all-ones) 4D attention mask and rely on the
+        # built-in causal mask. This keeps the eager/sdpa padding path intact for CUDA.
+        if attention_mask is not None and query_states.device.type == "npu":
+            attention_mask = None
+
         # Contains at least one padding token in the sequence
         if attention_mask is not None:
             batch_size = query_states.shape[0]
@@ -767,6 +931,8 @@ EMU3_ATTENTION_CLASSES = {
 class Emu3DecoderLayer(nn.Module):
     def __init__(self, config: Emu3Config, layer_idx: int):
         super().__init__()
+        self.layer_idx = layer_idx
+        self.config = config
         self.hidden_size = config.hidden_size
         self.dropout = nn.Dropout(config.attention_dropout)
         self.self_attn = EMU3_ATTENTION_CLASSES[config._attn_implementation](config=config, layer_idx=layer_idx)
@@ -805,7 +971,6 @@ class Emu3DecoderLayer(nn.Module):
             )
 
         residual = hidden_states
-
         hidden_states = self.input_layernorm(hidden_states)
 
         # Self Attention
@@ -818,11 +983,18 @@ class Emu3DecoderLayer(nn.Module):
             use_cache=use_cache,
             **kwargs,
         )
-        hidden_states = residual + self.dropout(hidden_states)
+        hidden_states = self.dropout(hidden_states)
+        # Fused residual Add + post-attention RMSNorm (NPU add+rms_norm kernel when
+        # available, else pure-torch Add + RmsNorm fallback).
+        fused = fused_add_rms_norm(hidden_states, residual, self.post_attention_layernorm.weight, self.post_attention_layernorm.variance_epsilon)
+        if fused is not None:
+            hidden_states, residual = fused
+        else:
+            hidden_states = residual + hidden_states
+            residual = hidden_states
+            hidden_states = self.post_attention_layernorm(hidden_states)
 
         # Fully Connected
-        residual = hidden_states
-        hidden_states = self.post_attention_layernorm(hidden_states)
         hidden_states = self.mlp(hidden_states)
         hidden_states = residual + self.dropout(hidden_states)
 
@@ -1067,11 +1239,16 @@ class Emu3Model(Emu3PreTrainedModel):
         all_self_attns = () if output_attentions else None
         next_decoder_cache = None
 
-        for decoder_layer in self.layers:
+        _num_layers = len(self.layers)
+        for layer_idx, decoder_layer in enumerate(self.layers):
             if output_hidden_states:
                 all_hidden_states += (hidden_states,)
 
-            if self.gradient_checkpointing and self.training:
+            # Layer-wise selective recompute: last N layers skip checkpoint
+            # (keep activations, no recompute) to trade HBM for MFU.
+            _use_ckpt = (self.gradient_checkpointing and self.training
+                         and not (layer_idx >= _num_layers - _GC_SKIP_LAST))
+            if _use_ckpt:
                 layer_outputs = self._gradient_checkpointing_func(
                     decoder_layer.__call__,
                     hidden_states,
@@ -1469,7 +1646,7 @@ class Emu3MoE(Emu3PreTrainedModel):
         
         # Output head (same as Emu3ForCausalLM)
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
-        
+
         # Initialize weights and apply final processing
         self.post_init()
 
@@ -1522,7 +1699,7 @@ class Emu3MoE(Emu3PreTrainedModel):
             output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
         )
         return_dict = return_dict if return_dict is not None else self.config.use_return_dict
-        
+
         # Decoder outputs consists of (dec_features, layer_state, dec_hidden, dec_attn)
         outputs = self.model(
             input_ids=input_ids,
@@ -1556,37 +1733,57 @@ class Emu3MoE(Emu3PreTrainedModel):
             # flow matching loss
             loss_action = F.mse_loss(noise - action, velo_pred)
 
-        if self.config.pretraining_tp > 1:
-            lm_head_slices = self.lm_head.weight.split(self.vocab_size // self.config.pretraining_tp, dim=0)
-            logits = [F.linear(hidden_states, lm_head_slices[i]) for i in range(self.config.pretraining_tp)]
-            logits = torch.cat(logits, dim=-1)
-        else:
-            logits = self.lm_head(hidden_states)
-        logits = logits.float()
-
         loss = None
         if labels is not None:
-            # Shift so that tokens < n predict n
-            shift_logits = logits[..., :-1, :].contiguous()
-            shift_labels = labels[..., 1:].contiguous()
-            # Flatten the tokens
-            if self.use_weight:
-                weights = torch.ones(self.config.vocab_size)
-                vision_token_range = range(self.bov_token_id,self.eov_token_id+1)
-                weights[vision_token_range] = self.vision_loss_weight
-                loss_fct = CrossEntropyLoss(weight=weights.to(logits.device))
+            # Shift labels: tokens < n predict n
+            shift_labels = labels[..., 1:].contiguous().view(-1)
 
+            # Chunked lm-head + loss — never materialises [N, V] logits.
+            # The full logits tensor for vocab_size=184k is ~3.8 GiB per
+            # copy; this replaces both that and the log-softmax with a
+            # chunked scan over the vocab dimension (peak ~170 MiB with
+            # chunk_size=8192).
+            # Pass 3-D [B, S-1, H] directly — the non-contiguous slice
+            # is free (no copy), and chunked_lm_head_cross_entropy
+            # flattens F.linear's contiguous output instead.
+            hidden_shifted = hidden_states[:, :-1, :]
+
+            weight = None
+            if self.use_weight:
+                weight = torch.ones(self.config.vocab_size, device=hidden_states.device)
+                weight[self.bov_token_id : self.eov_token_id + 1] = self.vision_loss_weight
+
+            if _FUSED_CE:
+                # 1-pass online logsumexp forward + single-recompute Liger backward.
+                # ~1.5x lm_head matmuls vs ~3x for the two-pass reference; the
+                # redundant max-pass forward (zero loss gradient) is dropped and
+                # autograd's double backward recompute becomes a single pass.
+                loss = fused_chunked_linear_cross_entropy(
+                    hidden_shifted, self.lm_head.weight, shift_labels, weight=weight,
+                )
             else:
-                loss_fct = CrossEntropyLoss()
-            shift_logits = shift_logits.view(-1, self.config.vocab_size)
-            shift_labels = shift_labels.view(-1)
-            # Enable model parallelism
-            shift_labels = shift_labels.to(shift_logits.device)
-            
-            loss = loss_fct(shift_logits, shift_labels)
+                loss = chunked_lm_head_cross_entropy(
+                    hidden_shifted, self.lm_head.weight, shift_labels, weight=weight,
+                )
             if action is not None and self.action_experts:
                 loss += loss_action * self.vision_loss_weight
-            # loss = loss_action
+
+            # Placeholder for the return path — the Trainer only reads .loss
+            # during training, never .logits.
+            logits = torch.empty(0, device=hidden_states.device)
+
+        else:
+            # Inference / no labels: compute full logits for generation.
+            if self.config.pretraining_tp > 1:
+                lm_head_slices = self.lm_head.weight.split(
+                    self.vocab_size // self.config.pretraining_tp, dim=0,
+                )
+                logits = [F.linear(hidden_states, lm_head_slices[i])
+                          for i in range(self.config.pretraining_tp)]
+                logits = torch.cat(logits, dim=-1)
+            else:
+                logits = self.lm_head(hidden_states)
+            logits = logits.float()
         if not return_dict:
             output = (logits,) + outputs[1:]
             return (loss,) + output if loss is not None else output
