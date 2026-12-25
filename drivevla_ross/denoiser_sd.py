@@ -10,6 +10,20 @@ from diffusers import DDPMScheduler
 from .upstream_ross import OriginalRossStableDiffusionXOmni, UNet2DConditionModel
 
 
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_UPSTREAM_NEGATIVE_PROMPT = os.path.join(
+    _REPO_ROOT,
+    "reference",
+    "transformers",
+    "src",
+    "transformers",
+    "models",
+    "qwen2_5_vl",
+    "modeling_ross",
+    "negative_prompt_sd15.pt",
+)
+
+
 class _RossLinear(nn.Linear):
     """Linear layer whose init still works under transformers' no_init_weights."""
 
@@ -36,7 +50,7 @@ class RossStableDiffusionXOmni(OriginalRossStableDiffusionXOmni):
         self.ln_pre = nn.LayerNorm(z_channel, elementwise_affine=False)
         self.pos_embed = nn.Parameter(torch.zeros(1, n_patches, z_channel), requires_grad=True)
         if negative_prompt_path is None:
-            negative_prompt_path = os.path.join(os.path.dirname(__file__), "negative_prompt_sd15.pt")
+            negative_prompt_path = _UPSTREAM_NEGATIVE_PROMPT
         self.negative_prompt_path = negative_prompt_path
         self.ln_pre_a = nn.LayerNorm(z_channel, elementwise_affine=False)
 
