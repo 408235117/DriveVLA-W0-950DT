@@ -1,18 +1,9 @@
 """Fused Add + RMSNorm for Emu3 NPU training.
 
-This module keeps only the ops that cannot be trivially inlined at the call
-site. RMSNorm / RoPE / SwiGLU are now called directly via torch_npu at their
-call sites in modeling_emu3.py (mirroring the SwiGLU fast-path pattern), so
-their thin wrappers were removed.
-
-fused_add_rms_norm wraps npu_add_rms_norm_v2_functional, which has NO autograd
-registration — its fallback backward is identity passthrough and silently
-drops the RMSNorm weight gradient. We wrap it in a custom autograd.Function
-that uses npu_rms_norm_backward in the backward pass. It is called inline in
-Emu3DecoderLayer.forward (residual + post-attention/post-MLP norm), so it
-cannot be an AtomicPatch on a standalone forward.
+fused_add_rms_norm wraps npu_add_rms_norm_v2_functional, which has no autograd
+registration — its fallback backward silently drops the weight gradient. We wrap
+it in a custom autograd.Function using npu_rms_norm_backward in backward.
 """
-
 import torch
 import os
 
@@ -36,18 +27,9 @@ def _npu_tensor(x):
 
 
 def fused_add_rms_norm(x, residual, weight, eps):
-    """Fused residual Add + RMSNorm using npu_add_rms_norm_v2_functional.
+    """Fused residual Add + RMSNorm via npu_add_rms_norm_v2_functional.
 
-    Replaces: residual + x, then RMSNorm(residual + x)
-    With: single npu_add_rms_norm_v2_functional kernel
-
-    Returns: (normed_output, residual_out) or None if not enabled.
-
-    forward : rstd, out, x_back = v2(x, res, w, eps); x_back = res + x
-    backward: (dx_back, dw) = npu_rms_norm_backward(gy, x_back, w, rstd)
-              with dx = dx_back, dr = dx_back (add symmetry)
-    Numerics verified against the standard RMSNorm backward (dw rel 0.0%,
-    dx_back rel 0.2%).
+    Returns (normed_output, residual_out), or None if not enabled.
     """
     try:
         import torch_npu
@@ -65,15 +47,12 @@ def fused_add_rms_norm(x, residual, weight, eps):
 class _FusedAddRMSNorm(torch.autograd.Function):
     """Differentiable fused Add + RMSNorm.
 
-    forward : out = RMSNorm(residual + x); x_back = residual + x
-              returns (out, x_back)
-    backward: (dx_back, dw) = npu_rms_norm_backward(grad_out, x_back, w, rstd)
-              dx = dx_back, dr = dx_back  (because x_back = x + residual)
+    forward: out = RMSNorm(residual + x); returns (out, x_back=residual+x).
+    backward: npu_rms_norm_backward gives (dx_back, dw); dx=dr=dx_back+grad_x_back.
     """
 
     @staticmethod
     def forward(ctx, x, residual, weight, eps):
-        # v2_functional returns (rstd, output, x_back)
         rstd, output, x_back = torch_npu.npu_add_rms_norm_v2_functional(
             x, residual, weight, eps)
         ctx.save_for_backward(x_back, weight, rstd)
@@ -82,12 +61,9 @@ class _FusedAddRMSNorm(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output, grad_x_back):
         x_back, weight, rstd = ctx.saved_tensors
-        # npu_rms_norm_backward(grad_y, x, gamma, rstd) -> (dx_back, dw)
         dx_back, dw = torch.ops.npu.npu_rms_norm_backward(
             grad_output, x_back, weight, rstd)
-        # x_back = x + residual  =>  dx = dx_back, dresidual = dx_back
-        # grad_x_back feeds the residual-out (x_back) consumer; since forward
-        # returned x_back = x + residual, its gradient also flows back to both.
+        # x_back = x + residual  =>  dx = dr = dx_back + grad_x_back
         dx = dx_back + grad_x_back
         dr = dx_back + grad_x_back
         return dx, dr, dw, None
