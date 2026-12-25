@@ -40,10 +40,7 @@ export EMU3_NPU_ROPE=0
 export EMU3_NPU_ADD_RMSNORM=0
 export EMU3_FUSED_CE=0
 export EMU3_FUSED_GATEUP=0
-export EMU3_FUSED_QKV=0
-export EMU3_ATTN_BSH=0
 export GC_SKIP_LAST_LAYERS=0
-export GC_SELECTIVE_CE=0
 
 # Python path
 export PYTHONPATH="$ROOT:$ROOT/reference/Emu3:$PYTHONPATH"

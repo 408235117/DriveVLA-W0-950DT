@@ -17,18 +17,6 @@ from datetime import datetime
 import threading
 from queue import Queue
 
-# ---------------------------------------------------------------------------
-# Precision-alignment seeding (msprobe). Runs at import time, matching clean.
-# msprobe (MindStudio Precision Toolkit) is an external, non-pip tool; guard so
-# the training path still imports in environments without it. When msprobe is
-# absent, the opt-in set_reproducibility() / disable_model_dropout() (gated by
-# --deterministic) provide the equivalent pure-torch determinism.
-# ---------------------------------------------------------------------------
-try:
-    from msprobe.pytorch import seed_all
-    seed_all(seed=1234, mode=True, rm_dropout=True)
-except ImportError:
-    pass
 # 获取当前脚本的目录
 current_dir = os.path.dirname(os.path.abspath(__file__))
 # 获取父目录(即包含train和reference的目录)
@@ -517,6 +505,14 @@ def train():
     # via --deterministic). Mirrors msprobe.pytorch.seed_all() determinism.
     if training_args.deterministic:
         set_reproducibility(training_args.seed, deterministic=True)
+        # msprobe (MindStudio Precision Toolkit) is an optional external tool;
+        # when present, its seed_all() mirrors the pure-torch set_reproducibility()
+        # above. Guarded so the path is identical with/without msprobe installed.
+        try:
+            from msprobe.pytorch import seed_all
+            seed_all(seed=training_args.seed, mode=True, rm_dropout=True)
+        except ImportError:
+            pass
         print(f"[Reproducibility] enabled (seed={training_args.seed})")
 
     # Handle resolution parameter conversion from string to tuple
