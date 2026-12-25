@@ -3,12 +3,12 @@
 # Qwen3-VL ROSS NAVSIM SFT training launcher (single-node).
 #
 # Usage:
-#   bash scripts/scripts_train/train_qwen_vla_navsim.sh \
+#   bash tests/train_qwen_vla_navsim.sh \
 #       --model_name_or_path $WEIGHTS_DIR/Qwen3-VL-8B-Instruct \
 #       --sd_model_path $WEIGHTS_DIR/stable-diffusion-v1-5 \
 #       --data_path $DATA_DIR/navsim_trainval.pkl \
 #       --data_root $DATA_DIR/openscene-v1.1/sensor_blobs/trainval \
-#       --device npu --ngpus 8 \
+#       --device npu --node 8 \
 #       --batch_size 24 --max_pixels 903168 \
 #       --max_steps 4000 --learning_rate 5e-5 --warmup_steps 50 \
 #       --logging_steps 10 \
@@ -24,10 +24,34 @@
 #
 set -euo pipefail
 
-ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+die() { echo "ERROR: $*" >&2; exit 1; }
+
+resolve_repo_root() {
+  if [ -n "${DRIVEVLA_ROOT:-}" ] && [ -f "$DRIVEVLA_ROOT/utils/train_qwen_vla.py" ]; then
+    (cd "$DRIVEVLA_ROOT" && pwd)
+    return 0
+  fi
+  if [ -f "$SCRIPT_DIR/utils/train_qwen_vla.py" ]; then
+    printf '%s\n' "$SCRIPT_DIR"
+    return 0
+  fi
+  if [ -f "$SCRIPT_DIR/../utils/train_qwen_vla.py" ]; then
+    (cd "$SCRIPT_DIR/.." && pwd)
+    return 0
+  fi
+  return 1
+}
+
+ROOT=$(resolve_repo_root) || die "cannot locate DriveVLA-W0 checkout (set DRIVEVLA_ROOT or place launcher in the repo root or tests/)"
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
 
-die() { echo "ERROR: $*" >&2; exit 1; }
+PATHS_ENV_FILE="${DRIVEVLA_PATHS_ENV:-$SCRIPT_DIR/local_paths.env}"
+if [ -f "$PATHS_ENV_FILE" ]; then
+  # shellcheck disable=SC1090
+  source "$PATHS_ENV_FILE"
+  echo ">>> sourced local paths: $PATHS_ENV_FILE"
+fi
 
 usage() {
   cat <<EOF
@@ -43,7 +67,7 @@ Required:
 Model / attention:
   --action_tokenizer_path <p>  FAST tokenizer (default: $ROOT/configs/fast)
   --device <npu|cuda>          Training device (default: npu)
-  --ngpus <n>                  GPUs/NPUs per node (default: 8)
+  --ngpus / --node <n>         GPUs/NPUs per node (default: 8)
   --fp <bf16|fp16|fp32>        Precision (default: bf16)
   --attn_type <fa2|sdpa>       Attention implementation (default: fa2)
   --max_pixels <n>             Max image pixels (default: 150528; 903168 at bs24)
@@ -59,7 +83,8 @@ Model / attention:
 Training:
   --batch_size <n>             Per-device batch size (default: 24)
   --grad_accum <n>             Gradient accumulation steps (default: 1)
-  --max_steps <n>              Max training steps (default: 4000)
+  --max_steps / --max_iter <n>
+                               Max training steps (default: 4000)
   --learning_rate <f>          Learning rate (default: 5e-5)
   --weight_decay <f>           Weight decay (default: 0.1)
   --warmup_steps <n>           Warmup steps (default: 50)
@@ -83,11 +108,11 @@ Output:
 EOF
 }
 
-MODEL_NAME_OR_PATH=""
-SD_MODEL_PATH=""
-DATA_PATH=""
-DATA_ROOT=""
-ACTION_TOKENIZER_PATH="$ROOT/configs/fast"
+MODEL_NAME_OR_PATH="${MODEL_NAME_OR_PATH:-${WEIGHTS_DIR:+$WEIGHTS_DIR/Qwen3-VL-8B-Instruct}}"
+SD_MODEL_PATH="${SD_MODEL_PATH:-${WEIGHTS_DIR:+$WEIGHTS_DIR/stable-diffusion-v1-5}}"
+DATA_PATH="${DATA_PATH:-${DATA_DIR:+$DATA_DIR/navsim_trainval.pkl}}"
+DATA_ROOT="${DATA_ROOT:-${DATA_DIR:+$DATA_DIR/openscene-v1.1/sensor_blobs/trainval}}"
+ACTION_TOKENIZER_PATH="${ACTION_TOKENIZER_PATH:-$ROOT/configs/fast}"
 DEVICE="npu"
 NGPUS="8"
 BATCH_SIZE="24"
@@ -100,12 +125,12 @@ LOGGING_STEPS="10"
 SAVE_MODEL="false"
 SAVE_STEPS="2000"
 SAVE_TOTAL_LIMIT="2"
-OUTPUT_DIR="$ROOT/logs/train_qwen_vla_$TIMESTAMP"
-EXP_NAME="navsim"
+OUTPUT_DIR="${OUTPUT_DIR:-$ROOT/logs/train_qwen_vla_$TIMESTAMP}"
+EXP_NAME="${EXP_NAME:-navsim}"
 FP="bf16"
 ATTN_TYPE="fa2"
 ZERO_STAGE="2"
-DEEPSPEED_CONFIG=""
+DEEPSPEED_CONFIG="${DEEPSPEED_CONFIG:-}"
 MAX_PIXELS="150528"
 MIN_PIXELS="12544"
 MODEL_MAX_LENGTH="4096"
@@ -132,10 +157,10 @@ while [[ $# -gt 0 ]]; do
     --data_root)             DATA_ROOT="$2";             shift 2 ;;
     --action_tokenizer_path) ACTION_TOKENIZER_PATH="$2"; shift 2 ;;
     --device)                DEVICE="$2";                shift 2 ;;
-    --ngpus)                 NGPUS="$2";                 shift 2 ;;
+    --ngpus|--node)          NGPUS="$2";                 shift 2 ;;
     --batch_size)            BATCH_SIZE="$2";            shift 2 ;;
     --grad_accum)            GRAD_ACCUM="$2";            shift 2 ;;
-    --max_steps)             MAX_STEPS="$2";             shift 2 ;;
+    --max_steps|--max_iter)  MAX_STEPS="$2";             shift 2 ;;
     --learning_rate)         LR="$2";                    shift 2 ;;
     --weight_decay)          WEIGHT_DECAY="$2";          shift 2 ;;
     --warmup_steps)          WARMUP_STEPS="$2";          shift 2 ;;
@@ -184,6 +209,15 @@ TUNE_MM_MLP=$(normalize_bool "$TUNE_MM_MLP")
 TUNE_MM_VISION=$(normalize_bool "$TUNE_MM_VISION")
 PIN_MEMORY=$(normalize_bool "$PIN_MEMORY")
 
+# Resolve relative paths against the invocation directory before cd.
+for _var in MODEL_NAME_OR_PATH SD_MODEL_PATH DATA_PATH DATA_ROOT ACTION_TOKENIZER_PATH OUTPUT_DIR; do
+  _val="${!_var}"
+  if [ -n "$_val" ] && [[ "$_val" != /* ]]; then
+    printf -v "$_var" '%s' "$PWD/$_val"
+  fi
+done
+unset _val _var
+
 # ============================================================
 # Validate inputs
 # ============================================================
@@ -222,6 +256,11 @@ if [ -z "$DEEPSPEED_CONFIG" ]; then
     3) DEEPSPEED_CONFIG="$ROOT/scripts/sft/zero3.json" ;;
     *) die "--zero_stage must be 2 or 3 (got '$ZERO_STAGE')" ;;
   esac
+else
+  case "$DEEPSPEED_CONFIG" in
+    /*) ;;
+    *) DEEPSPEED_CONFIG="$PWD/$DEEPSPEED_CONFIG" ;;
+  esac
 fi
 [ -f "$DEEPSPEED_CONFIG" ] || die "DeepSpeed config not found: $DEEPSPEED_CONFIG"
 
@@ -241,8 +280,13 @@ esac
 # Device / NPU environment
 # ============================================================
 if [ "$DEVICE" = "npu" ]; then
-  # shellcheck source=scripts/scripts_train/env_npu.sh
-  source "$ROOT/scripts/scripts_train/env_npu.sh"
+  ENV_NPU="$SCRIPT_DIR/env_npu.sh"
+  if [ ! -f "$ENV_NPU" ] && [ -f "$ROOT/tests/env_npu.sh" ]; then
+    ENV_NPU="$ROOT/tests/env_npu.sh"
+  fi
+  [ -f "$ENV_NPU" ] || die "env_npu.sh not found next to launcher: $SCRIPT_DIR/env_npu.sh"
+  # shellcheck source=tests/env_npu.sh
+  source "$ENV_NPU"
   export ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES:-$(seq -s, 0 $((NGPUS - 1)))}"
   export ROSS_NPU_FA2=0
   [ "$ATTN_TYPE" = "fa2" ] && export ROSS_NPU_FA2=1

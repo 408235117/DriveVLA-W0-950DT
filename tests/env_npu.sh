@@ -1,7 +1,7 @@
 #!/bin/bash
 # NPU runtime environment for the DriveVLA-W0 Qwen3-VL training path.
 # Usage:
-#   source scripts/scripts_train/env_npu.sh
+#   source tests/env_npu.sh
 
 # ==================== CANN environment ====================
 CANN_INSTALL_PATH_CONF='/etc/Ascend/ascend_cann_install.info'

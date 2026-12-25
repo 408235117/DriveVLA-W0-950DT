@@ -353,7 +353,7 @@ export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
    ```shell
    cd $CODE_DIR
 
-   bash scripts/scripts_train/train_qwen_vla_navsim.sh \
+   bash tests/train_qwen_vla_navsim.sh \
      --model_name_or_path $WEIGHTS_DIR/Qwen3-VL-8B-Instruct \
      --sd_model_path $WEIGHTS_DIR/stable-diffusion-v1-5 \
      --data_path $DATA_DIR/navsim_trainval.pkl \
