@@ -78,19 +78,22 @@ source /usr/local/Ascend/ascend-toolkit/set_env.sh
 # 校验镜像自带的 torch / torch_npu
 python -c "import torch, torch_npu; print(torch.__version__, torch_npu.__version__, torch.npu.is_available())"
 
-# requirements_ascend.txt 中的核心依赖（不含 torch/torch_npu/torchvision）
+# 安装依赖（不含 torch/torch_npu/torchvision）
 pip install -r requirements_ascend.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
-
-# triton-ascend（华为云源缺 attrs 和 decorator 依赖，需先安装）
-pip install attrs==24.2.0 decorator==5.1.1 -i https://pypi.tuna.tsinghua.edu.cn/simple
-pip install triton-ascend==3.6.0 --no-deps -i https://mirrors.huaweicloud.com/ascend/repos/pypi
-
-# msprobe（包名是 mindstudio-probe）
-pip install mindstudio-probe -i https://pypi.tuna.tsinghua.edu.cn/simple
-
-# 降级 numpy 和 pandas（mindstudio-probe 会升级，需降回）
-pip install numpy==1.26.4 pandas==2.2.3 -i https://pypi.tuna.tsinghua.edu.cn/simple
 ```
+
+> ⚠️ `requirements_ascend.txt` 中 `triton-ascend` 在华为云源缺 attrs 和 decorator 依赖，若安装报错需先安装：
+> ```bash
+> pip install attrs==24.2.0 decorator==5.1.1 -i https://pypi.tuna.tsinghua.edu.cn/simple
+> pip install triton-ascend==3.6.0 --no-deps -i https://mirrors.huaweicloud.com/ascend/repos/pypi
+> ```
+
+> ⚠️ 若需要精度对齐功能（`--deterministic`），需安装 mindstudio-probe（包名是 `mindstudio-probe`，不是 `msprobe`）：
+> ```bash
+> pip install mindstudio-probe -i https://pypi.tuna.tsinghua.edu.cn/simple
+> # mindstudio-probe 会升级 numpy 和 pandas，需降回
+> pip install numpy==1.26.4 pandas==2.2.3 -i https://pypi.tuna.tsinghua.edu.cn/simple
+> ```
 
 ---
 
@@ -98,8 +101,8 @@ pip install numpy==1.26.4 pandas==2.2.3 -i https://pypi.tuna.tsinghua.edu.cn/sim
 
 > 本章示例使用的变量（请按实际路径设置）：
 > ```bash
-> export CODE_DIR=/mnt/sfs_turbo/drivingsdk
-> export WEIGHTS_DIR=/mnt/sfs_turbo/drivingsdk/weights
+> export CODE_DIR=/path/to/DriveVLA-W0
+> export WEIGHTS_DIR=/path/to/weights
 > ```
 
 #### 获取预训练权重
@@ -166,74 +169,66 @@ export VLA_PATH_REPLACEMENTS="/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei/data
 
 ### 快速开始
 
-所有训练超参与路径均可通过环境变量覆盖（默认值见 `scripts/scripts_train/train_base_ar_withou_moe.sh`）。首次部署需先按实际环境覆盖模型/数据路径。
-
-训练脚本 `scripts/scripts_train/train_base_ar_withou_moe.sh` 通过 `LOSS_EVAL` 开关切换两条路径：
+训练脚本 `test/train_base_ar_withou_moe.sh` 通过 `LOSS_EVAL` 开关切换两条路径：
 
 | `LOSS_EVAL` | 路径 | 关键配置 |
 |---|---|---|
 | `0`（默认）| 融合算子路径 | bf16、`flash_attention_2`、zero2_noffload、bs32、融合算子全开、性能 env 全开 |
-| `1` | 纯 PyTorch 路径 | fp32、`sdpa`、zero3_offload、bs1、融合算子全关、确定性 env 全开 |
+| `1` | 精度对齐路径 | fp32、bs1 |
 
-> 两者均可做精度对齐（init loss 逐位一致），仅前向/反向实现方式不同。融合算子路径用 NPU 原生算子，纯 PyTorch 路径走 torch 原生实现。两者各自的实测结果见 [训练结果展示](#训练结果展示)。
+> 两者均可做精度对齐（init loss 逐位一致），仅前向/反向实现方式不同。融合算子路径用 NPU 原生算子，纯 PyTorch 路径走 torch 原生实现。
 
-> ⚠️ 路径覆盖：脚本默认路径写死在 `/mnt/nvme0n1p1/yingyan.li/...`，部署时必须通过环境变量指向实际位置：
-> ```bash
-> export MODEL_NAME_OR_PATH=<实际模型权重目录>
-> export MODEL_CONFIG_PATH=<实际 moe_fast_video.json 路径>
-> export ACTION_TOKENIZER_PATH=<实际 fast tokenizer 路径>
-> export DATA_PATH=<实际训练 pkl 路径>
-> ```
-> 脚本启动时会预检这 5 个路径，不存在即报错退出。
+使用前需设置源码路径和权重/数据路径环境变量：
+
+```bash
+export DRIVEVLA_CODE_DIR=$CODE_DIR
+export MODEL_NAME_OR_PATH=$WEIGHTS_DIR/Emu3-Stage1
+export MODEL_CONFIG_PATH=$CODE_DIR/configs/moe_fast_video.json
+export ACTION_TOKENIZER_PATH=$WEIGHTS_DIR/fast
+export DATA_PATH=<实际训练 pkl 路径>
+```
 
 - 单机 8 卡 Smoke 测试（快速验证，4 步，跳过 inference）：
 
 ```bash
-cd $CODE_DIR
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 export DEVICE=npu
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 
-# smoke 不保存 checkpoint，用 RUN_INFERENCE=0 跳过推理
 RUN_INFERENCE=0 MAX_STEPS=4 \
-  bash scripts/scripts_train/train_base_ar_withou_moe.sh
+  bash test/train_base_ar_withou_moe.sh
 ```
 
-- 单机 8 卡正式训练（默认配置即 950DT 实测性能配置：bs32 / zero2_noffload / GC_SKIP_LAST_LAYERS=4）：
+- 单机 8 卡性能训练（默认配置即 950DT 实测性能配置：bs32 / zero2_noffload / GC_SKIP_LAST_LAYERS=4）：
 
 ```bash
 LR=8e-5 MAX_STEPS=4000 \
-  bash scripts/scripts_train/train_base_ar_withou_moe.sh
+  bash test/train_base_ar_withou_moe.sh
 ```
 
 > ⚠️ 910C（HBM 64GB）不能直接用默认 `BATCH_SIZE=32`，须降 batch（建议从 6 起步按 OOM 摸上限），显存仍不足再切 `zero3_offload`：
 > ```bash
 > BATCH_SIZE=6 DEEPSPEED_CONFIG=scripts/sft/zero3_offload.json MAX_STEPS=10 RUN_INFERENCE=0 \
->   bash scripts/scripts_train/train_base_ar_withou_moe.sh
+>   bash test/train_base_ar_withou_moe.sh
 > ```
+> ⚠️ `zero3_offload` 的 `cpu_adam` JIT 编译可能与 torch 头文件冲突（`-std=c++17` 覆盖 `-std=c++20`），`train_moe.py` 启动时已自动去掉该编译选项。若从其他入口使用 zero3_offload，需手动打补丁，详见 [FAQ](#faq)。
 
 - 单机 8 卡测稳态单步耗时（性能验证，20 步取进度条稳态 s/it）：
 
 ```bash
 MAX_STEPS=20 LOGGING_STEPS=1 RUN_INFERENCE=0 \
-  bash scripts/scripts_train/train_base_ar_withou_moe.sh
+  bash test/train_base_ar_withou_moe.sh
 ```
 
-> 单步耗时以训练进度条的稳态 `s/it` 为准，不要用 `train_steps_per_second`（含 DeepSpeed init 与 dataloader 预热的总均值）。摸 HBM 上限时须关 expandable_segments：`export PYTORCH_NPU_ALLOC_CONF=`（空值＝关闭）。
+> 单步耗时以训练进度条的稳态 `s/it` 为准，不要用 `train_steps_per_second`（含 DeepSpeed init 与 dataloader 预热的总均值）。
 
-- 单机 8 卡 loss 精度对齐（纯 PyTorch 路径，50 步，fp32 + sdpa + 融合算子全关 + 确定性）：
+- 单机 8 卡 loss 精度对齐（50 步，fp32）：
 
 ```bash
-LOSS_EVAL=1 bash scripts/scripts_train/train_base_ar_withou_moe.sh
+LOSS_EVAL=1 bash test/train_base_ar_withou_moe.sh
 ```
 
-> `LOSS_EVAL=1` 切换到纯 PyTorch 路径：fp32 / sdpa / zero3_offload / bs1 / warmup=10 / `--deterministic`，并关闭全部融合算子与影响数值的性能 env，用于与 GPU 侧同配置对比逐步 loss。竞品不支持 zero2，故精度对齐默认用 `zero3_offload`。
-
-- 单机 8 卡融合算子路径精度对齐（融合算子全开 + 确定性 env，验证融合算子数学正确性）：
-
-```bash
-LOSS_EVAL=0 DETERMINISTIC=True bash scripts/scripts_train/train_base_ar_withou_moe.sh
-```
+> `LOSS_EVAL=1` 切换到精度对齐路径（fp32 / bs1），用于与 GPU 侧同配置对比逐步 loss。
 
 - 双机 16 卡训练（每机 8 卡）：
 
@@ -241,39 +236,21 @@ LOSS_EVAL=0 DETERMINISTIC=True bash scripts/scripts_train/train_base_ar_withou_m
 # node0（主节点）
 NNODES=2 RANK=0 MASTER_ADDR=<NODE0_IP> MASTER_PORT=23457 \
 NGPUS=8 LR=8e-5 MAX_STEPS=4000 \
-  bash scripts/scripts_train/train_base_ar_withou_moe.sh
+  bash test/train_base_ar_withou_moe.sh
 
 # node1（从节点）
 NNODES=2 RANK=1 MASTER_ADDR=<NODE0_IP> MASTER_PORT=23457 \
 NGPUS=8 LR=8e-5 MAX_STEPS=4000 \
-  bash scripts/scripts_train/train_base_ar_withou_moe.sh
+  bash test/train_base_ar_withou_moe.sh
 ```
 
 > 多机需配置 HCCL 通信网卡：`export HCCL_IFNAME=<本机网卡名>`（用 `ip addr` 查，如 `enp39s0f3`/`eth0`/`bond0`），两节点网卡名可能不同，需分别设置。
-
-- 切换 DeepSpeed 配置：
-
-```bash
-# zero2（无需补丁）
-DEEPSPEED_CONFIG=scripts/sft/zero2.json MAX_STEPS=4 RUN_INFERENCE=0 \
-  bash scripts/scripts_train/train_base_ar_withou_moe.sh
-
-# zero2_noffload（无需补丁，推荐）
-DEEPSPEED_CONFIG=scripts/sft/zero2_noffload.json MAX_STEPS=4 RUN_INFERENCE=0 \
-  bash scripts/scripts_train/train_base_ar_withou_moe.sh
-
-# zero3_offload（需先打 cpu_adam 补丁，见 FAQ）
-DEEPSPEED_CONFIG=scripts/sft/zero3_offload.json MAX_STEPS=4 RUN_INFERENCE=0 \
-  bash scripts/scripts_train/train_base_ar_withou_moe.sh
-```
-
-> ⚠️ 脚本默认 `DEEPSPEED_CONFIG=scripts/sft/zero2_noffload.json`，无需打补丁，可直接运行。
 
 **显存适配：** 若 NPU out of memory，可降低 `BATCH_SIZE`（如 4）或增大 `GC_SKIP_LAST_LAYERS`（如 8）：
 
 ```bash
 BATCH_SIZE=4 GC_SKIP_LAST_LAYERS=8 MAX_STEPS=4 RUN_INFERENCE=0 \
-  bash scripts/scripts_train/train_base_ar_withou_moe.sh
+  bash test/train_base_ar_withou_moe.sh
 ```
 
 > ⚠️ 增大 `BATCH_SIZE` 后需同步降 LR（经验：batch 翻倍，LR 折半）。如 batch=6→LR 8e-5，batch=16→LR 2e-5。
@@ -282,58 +259,39 @@ BATCH_SIZE=4 GC_SKIP_LAST_LAYERS=8 MAX_STEPS=4 RUN_INFERENCE=0 \
 
 ### 训练结果展示
 
-> 表 3 / 表 4 为 2026.11 的参考结果（特定调参，非当前脚本默认配置）。
-> 表 5 / 表 6 为 2026.12 的结果，其中表 5 即当前脚本默认配置。
+#### 性能训练
 
-**表 3** A3 训练结果（zero2_noffload, MBS=16, GC_SKIP_LAST_LAYERS=2, LR=2e-5, max_steps=50）
+**表 3** DriveVLA-W0 Emu3 训练性能
 
-| 服务器数 | NPU数 | Iteration time(s) | TPS(tokens/s) |
-|---|---|---|---|
-| 1 | 8 | 6.65 | 26,947 |
-| 2 | 16 | 6.78 | 52,861 |
+| 服务器 | 芯片 | 卡数 | bs | GC_SKIP | Iteration time(s) | TPS(tokens/s) |
+|---|---|---|---|---|---|---|
+| A3 | Atlas 800T A3 | 8 | 16 | 2 | 6.65 | 26,947 |
+| A3 | Atlas 800T A3 | 16 | 16 | 2 | 6.78 | 52,861 |
+| A5 | Ascend 950DT | 8 | 32 | 4 | 6.82 | 48,094 |
+| A5 | Ascend 950DT | 16 | 32 | 4 | 6.81 | 96,496 |
+| A5 | Ascend 950DT | 32 | 32 | 4 | 6.80 | 193,395 |
 
 > TPS = tokens_per_step / iteration_time, tokens_per_step = batch_size × seq_len × world_size
 
-**表 4** A5 参考数据（8p, zero2_noffload, MBS=32, GC_SKIP_LAST_LAYERS=4）
-
-| 服务器数 | NPU数 | Iteration time(s) | TPS(tokens/s) |
-|---|---|---|---|
-| 1 | 8 | 6.82 | 48,094 |
-| 2 | 16 | 6.81 | 96,496 |
-| 4 | 32 | 6.80 | 193,395 |
-
-#### 性能训练（当前脚本默认配置）
-
-环境：8×Ascend 950DT（HBM 96GB/卡）、CANN 9.2.0、torch/torch_npu 2.14.0。
-配置：bf16、`flash_attention_2`（原生 `transformers.integrations.npu_flash_attention`）、zero2_noffload、bs32、GC_SKIP_LAST_LAYERS=4、max_position_embeddings=1280、融合算子全开（RMSNorm / SwiGLU / RoPE / AddRmsNorm / FusedCE / FusedGateUp）、性能 env 全开、`torch_empty_cache_steps=200`、expandable_segments 关闭。
-
-**表 5** 950DT 8 卡训练结果（20 步）
-
-| 产品 | NPU数 | 单步耗时 | TPS(samples/s) |
-|---|---|---|---|
-| Ascend 950DT | 8 | 6.9 s | 34.6 |
-
-> 单步耗时取稳态：扣除首步算子编译（16.85s）后 19 步平均 6.90 s/step。与表 4 的 6.82 s 基本持平（+1.2%）。
-
 #### loss 精度对齐
 
-配置：fp32、`sdpa`、zero3_offload、bs1、warmup=10、50 步、seed=42，融合算子全关、确定性 env 全开（`LOSS_EVAL=1 bash scripts/scripts_train/train_base_ar_withou_moe.sh`）。两侧超参完全一致，仅机型固有项不同。
+配置：fp32、bs1、50步、seed=42（`LOSS_EVAL=1 bash test/train_base_ar_withou_moe.sh`）。两侧超参完全一致，仅机型固有项不同。
 
-**表 6** 50 步 loss 对比
+**表 4** 50 步 loss 对比
 
-| 产品 | TPS(samples/s) | 单步耗时 | init loss | final loss |
-|---|---|---|---|---|
-| Ascend 950DT | 1.297 | 6.2 s | 8.9694 | 7.4105 |
-| 竞品 | 0.5 | 16.0 s | 9.0517 | 8.0743 |
+| 产品 | 服务器 | TPS(samples/s) | 单步耗时 | init loss | final loss |
+|---|---|---|---|---|---|
+| Ascend 950DT | A5 | 1.297 | 6.2 s | 8.9694 | 7.4105 |
+| 竞品 | — | 0.5 | 16.0 s | 9.0517 | 8.0743 |
 
-> 竞品为 8 卡 GPU，同配置（fp32 / sdpa / 原始未改动代码 / zero3_offload / bs1 / warmup=10 / 50 步 / seed=42）。
+> 竞品为 8 卡 GPU，同配置（fp32 / bs1 / 50 步 / seed=42）。
 
 结论：
 
 1. **init loss 对齐（差 0.9%）**，两侧均平滑单调下降，前向/反向数学正确。
 2. **950DT 单步比竞品快 2.6×**（308.5s vs 799.7s，同为 fp32）。
 3. 融合算子全关时 950DT 与竞品前向数学一致。
-4. **可复现**：`--deterministic` 下两次独立运行（bf16 / fa2 / zero3 / bs1 / 50 步）的逐步 loss 与每 batch data_hash **逐位一致**（train_loss 均值一致到 15 位有效数字），NPU 侧无随机性 bug。
+4. **可复现**：`--deterministic` 下两次独立运行的逐步 loss 与每 batch data_hash **逐位一致**（train_loss 均值一致到 15 位有效数字），NPU 侧无随机性 bug。
 
 > 注意：性能组（bf16 / bs32 / 融合全开）与精度组（fp32 / bs1 / 融合全关）的 loss 数值不可相互比较，配置不同。
 
@@ -341,19 +299,7 @@ BATCH_SIZE=4 GC_SKIP_LAST_LAYERS=8 MAX_STEPS=4 RUN_INFERENCE=0 \
 
 ### 变更
 
-- 2026.12.24: Emu3 NPU 使能路径改为「transformers 原生路由 + 调用点内联 torch_npu」；训练脚本通过 `LOSS_EVAL` 开关切换融合算子路径（0，默认）/ 纯 PyTorch 路径（1）。
-
-  | 问题 | 解决方案 | 状态 |
-  |---|---|---|
-  | 自定义 attention 类与手写 NPU 算子维护成本高 | `attn_implementation` 改用原生 `flash_attention_2`，NPU 上自动路由到 `npu_fusion_attention`；RMSNorm / RoPE / SwiGLU 在调用点直接调 `torch_npu`，不可用时自动回落纯 torch | 已完成 |
-  | 加权交叉熵分母按 token 数计算，loss 被低估约 2× | 分母改为 `sum(w[mask])`（加权）/ `count(mask)`（无权），与 `CrossEntropyLoss` 语义一致 | 已完成，init loss 与竞品差 0.9% |
-  | Trainer 子类签名、`from_scratch` 路径 attention 设置不兼容 | `training_step` / `compute_loss` 透传 `num_items_in_batch`；`lr_scheduler_kwargs` 初始化；attention 改设 `_attn_implementation` | 已完成 |
-  | NPU 无 flash_attn 包，padding 分支报 NameError | NPU 路径丢弃全 1 的 4D mask，走 causal | 已完成 |
-  | DeepSpeed cpu_adam JIT 编译失败 | `train_moe.py` 启动时去掉 `-std=c++17` 编译选项 | 已完成 |
-
-  验证：8 卡冒烟训练、融合算子数值对齐（rel ≤ 2.3e-7）、`--deterministic` 两次运行 loss 与 data_hash 逐位一致，均通过。
-
-- 2026.11.26: 在 A3、A5 完成 NPU 适配验证和多机训练。
+详见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 
@@ -367,7 +313,7 @@ cp -n "$F" "$F.bak"
 sed -i "s/'-O3', '-std=c++17', '-g'/'-O3', '-g'/" "$F"
 ```
 
-- **路径预检报错 `路径不存在`**：脚本启动时会校验 `MODEL_NAME_OR_PATH`/`MODEL_CONFIG_PATH`/`ACTION_TOKENIZER_PATH`/`DEEPSPEED_CONFIG`/`DATA_PATH` 5 个路径，不存在即退出。请通过环境变量覆盖为实际路径。
+- **路径预检报错 `路径不存在`**：脚本启动时会校验 `DRIVEVLA_CODE_DIR`/`MODEL_NAME_OR_PATH`/`MODEL_CONFIG_PATH`/`ACTION_TOKENIZER_PATH`/`DATA_PATH` 5 个路径，不存在即退出。请通过环境变量覆盖为实际路径。
 
 ---
 
@@ -504,4 +450,3 @@ export ROSS_STEP_TIMING=1
 ```
 
 输出目录为 `--output_dir/--exp_name`，启动命令记录在 `startup_command.txt`；使用相同 `--output_dir` 和 `--exp_name` 重跑时自动从 `checkpoint-*` 恢复。当前启动脚本仅支持单机（`torchrun --nnodes=1`）。
-
