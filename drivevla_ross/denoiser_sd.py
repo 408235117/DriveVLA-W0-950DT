@@ -2,6 +2,7 @@
 
 import math
 import os
+import sys
 
 import torch
 import torch.nn as nn
@@ -22,6 +23,25 @@ _UPSTREAM_NEGATIVE_PROMPT = os.path.join(
     "modeling_ross",
     "negative_prompt_sd15.pt",
 )
+
+
+class _CpuLoadTorch:
+    """Delegate torch attrs, but load negative prompt safely on CPU."""
+
+    def __getattr__(self, name):
+        return getattr(torch, name)
+
+    def load(self, *args, **kwargs):
+        kwargs.setdefault("map_location", "cpu")
+        kwargs.setdefault("weights_only", False)
+        return torch.load(*args, **kwargs)
+
+
+# Upstream forward/inference call torch.load(negative_prompt_path) without
+# map_location; the asset was saved on CUDA, so NPU needs an explicit CPU load.
+_denoiser_module = sys.modules[OriginalRossStableDiffusionXOmni.__module__]
+if getattr(_denoiser_module, "torch", None) is torch:
+    _denoiser_module.torch = _CpuLoadTorch()
 
 
 class _RossLinear(nn.Linear):
