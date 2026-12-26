@@ -169,12 +169,12 @@ export VLA_PATH_REPLACEMENTS="/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei/data
 
 ### 快速开始
 
-训练脚本 `test/train_emu3.sh` 通过 `LOSS_EVAL` 开关切换两条路径：
+训练脚本 `test/train_base_ar_withou_moe.sh` 通过 `LOSS_EVAL` 开关切换两条路径：
 
 | `LOSS_EVAL` | 路径 | 关键配置 |
 |---|---|---|
 | `0`（默认）| 融合算子路径 | bf16、`flash_attention_2`、zero2_noffload、bs32、融合算子全开、性能 env 全开 |
-| `1` | 纯 PyTorch 路径 | fp32、`sdpa`、zero3_offload、bs1、融合算子全关、确定性 env 全开 |
+| `1` | 精度对齐路径 | fp32、bs1 |
 
 > 两者均可做精度对齐（init loss 逐位一致），仅前向/反向实现方式不同。融合算子路径用 NPU 原生算子，纯 PyTorch 路径走 torch 原生实现。
 
@@ -196,20 +196,20 @@ export DEVICE=npu
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 
 RUN_INFERENCE=0 MAX_STEPS=4 \
-  bash test/train_emu3.sh
+  bash test/train_base_ar_withou_moe.sh
 ```
 
 - 单机 8 卡性能训练（默认配置即 950DT 实测性能配置：bs32 / zero2_noffload / GC_SKIP_LAST_LAYERS=4）：
 
 ```bash
 LR=8e-5 MAX_STEPS=4000 \
-  bash test/train_emu3.sh
+  bash test/train_base_ar_withou_moe.sh
 ```
 
 > ⚠️ 910C（HBM 64GB）不能直接用默认 `BATCH_SIZE=32`，须降 batch（建议从 6 起步按 OOM 摸上限），显存仍不足再切 `zero3_offload`：
 > ```bash
 > BATCH_SIZE=6 DEEPSPEED_CONFIG=scripts/sft/zero3_offload.json MAX_STEPS=10 RUN_INFERENCE=0 \
->   bash test/train_emu3.sh
+>   bash test/train_base_ar_withou_moe.sh
 > ```
 > ⚠️ `zero3_offload` 的 `cpu_adam` JIT 编译可能与 torch 头文件冲突（`-std=c++17` 覆盖 `-std=c++20`），`train_moe.py` 启动时已自动去掉该编译选项。若从其他入口使用 zero3_offload，需手动打补丁，详见 [FAQ](#faq)。
 
@@ -217,18 +217,18 @@ LR=8e-5 MAX_STEPS=4000 \
 
 ```bash
 MAX_STEPS=20 LOGGING_STEPS=1 RUN_INFERENCE=0 \
-  bash test/train_emu3.sh
+  bash test/train_base_ar_withou_moe.sh
 ```
 
 > 单步耗时以训练进度条的稳态 `s/it` 为准，不要用 `train_steps_per_second`（含 DeepSpeed init 与 dataloader 预热的总均值）。
 
-- 单机 8 卡 loss 精度对齐（纯 PyTorch 路径，50 步，fp32 + sdpa + 融合算子全关 + 确定性）：
+- 单机 8 卡 loss 精度对齐（50 步，fp32）：
 
 ```bash
-LOSS_EVAL=1 bash test/train_emu3.sh
+LOSS_EVAL=1 bash test/train_base_ar_withou_moe.sh
 ```
 
-> `LOSS_EVAL=1` 切换到纯 PyTorch 路径：fp32 / sdpa / zero3_offload / bs1 / warmup=10 / `--deterministic`，并关闭全部融合算子与影响数值的性能 env，用于与 GPU 侧同配置对比逐步 loss。竞品不支持 zero2，故精度对齐默认用 `zero3_offload`。
+> `LOSS_EVAL=1` 切换到精度对齐路径（fp32 / bs1），用于与 GPU 侧同配置对比逐步 loss。
 
 - 双机 16 卡训练（每机 8 卡）：
 
@@ -236,12 +236,12 @@ LOSS_EVAL=1 bash test/train_emu3.sh
 # node0（主节点）
 NNODES=2 RANK=0 MASTER_ADDR=<NODE0_IP> MASTER_PORT=23457 \
 NGPUS=8 LR=8e-5 MAX_STEPS=4000 \
-  bash test/train_emu3.sh
+  bash test/train_base_ar_withou_moe.sh
 
 # node1（从节点）
 NNODES=2 RANK=1 MASTER_ADDR=<NODE0_IP> MASTER_PORT=23457 \
 NGPUS=8 LR=8e-5 MAX_STEPS=4000 \
-  bash test/train_emu3.sh
+  bash test/train_base_ar_withou_moe.sh
 ```
 
 > 多机需配置 HCCL 通信网卡：`export HCCL_IFNAME=<本机网卡名>`（用 `ip addr` 查，如 `enp39s0f3`/`eth0`/`bond0`），两节点网卡名可能不同，需分别设置。
@@ -250,7 +250,7 @@ NGPUS=8 LR=8e-5 MAX_STEPS=4000 \
 
 ```bash
 BATCH_SIZE=4 GC_SKIP_LAST_LAYERS=8 MAX_STEPS=4 RUN_INFERENCE=0 \
-  bash test/train_emu3.sh
+  bash test/train_base_ar_withou_moe.sh
 ```
 
 > ⚠️ 增大 `BATCH_SIZE` 后需同步降 LR（经验：batch 翻倍，LR 折半）。如 batch=6→LR 8e-5，batch=16→LR 2e-5。
@@ -275,7 +275,7 @@ BATCH_SIZE=4 GC_SKIP_LAST_LAYERS=8 MAX_STEPS=4 RUN_INFERENCE=0 \
 
 #### loss 精度对齐
 
-配置：fp32、`sdpa`、zero3_offload、bs1、warmup=10、50 步、seed=42，融合算子全关、确定性 env 全开（`LOSS_EVAL=1 bash test/train_emu3.sh`）。两侧超参完全一致，仅机型固有项不同。
+配置：fp32、bs1、50步、seed=42（`LOSS_EVAL=1 bash test/train_base_ar_withou_moe.sh`）。两侧超参完全一致，仅机型固有项不同。
 
 **表 4** 50 步 loss 对比
 
@@ -284,7 +284,7 @@ BATCH_SIZE=4 GC_SKIP_LAST_LAYERS=8 MAX_STEPS=4 RUN_INFERENCE=0 \
 | Ascend 950DT | A5 | 1.297 | 6.2 s | 8.9694 | 7.4105 |
 | 竞品 | — | 0.5 | 16.0 s | 9.0517 | 8.0743 |
 
-> 竞品为 8 卡 GPU，同配置（fp32 / sdpa / 原始未改动代码 / zero3_offload / bs1 / warmup=10 / 50 步 / seed=42）。
+> 竞品为 8 卡 GPU，同配置（fp32 / bs1 / 50 步 / seed=42）。
 
 结论：
 
