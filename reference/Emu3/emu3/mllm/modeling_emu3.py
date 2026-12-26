@@ -33,30 +33,20 @@ from torch import nn
 from torch.nn import BCEWithLogitsLoss, CrossEntropyLoss, MSELoss
 
 
-# Fused chunked lm_head + CE: 1-pass online logsumexp + Liger backward.
-# Drops the redundant max-pass forward and double-recompute backward; never
-# materialises the full [N,V] logits. Accumulates lse in fp32. Env flag _FUSED_CE.
+# Fused chunked lm_head + CE: 1-pass online lse + Liger backward, no full [N,V] logits. Env flag _FUSED_CE.
 _FUSED_CE = os.environ.get('EMU3_FUSED_CE', '1') == '1'
 if _FUSED_CE:
     from emu3.mllm.fused_chunked_ce import fused_chunked_linear_cross_entropy
-    print('[CE] Fused chunked linear cross-entropy enabled (1-pass online lse + Liger backward)')
 
-# Fused gate/up: merge [W_gate; W_up] into one MatMul then npu_swiglu (no Cat).
-# Differentiable — autograd splits grad back to the two params for free. Env flag _FUSED_GATEUP.
+# Fused gate/up: merge [W_gate; W_up] into one MatMul then npu_swiglu (no Cat). Env flag _FUSED_GATEUP.
 _FUSED_GATEUP = os.environ.get('EMU3_FUSED_GATEUP', '1') == '1'
-if _FUSED_GATEUP:
-    print('[MLP] Candidate-1 fused gate/up (single MatMul + npu_swiglu, no Cat) enabled')
 
 _NPU_RMSNORM = os.environ.get('EMU3_NPU_RMSNORM', '1') == '1'
 _NPU_ROPE = os.environ.get('EMU3_NPU_ROPE', '1') == '1'
 _NPU_SWIGLU = os.environ.get('EMU3_NPU_SWIGLU', '1') == '1'
-_NPU_ADD_RMSNORM = os.environ.get('EMU3_NPU_ADD_RMSNORM', '1') == '1'
 
-# Layer-wise selective recompute: GC_SKIP_LAST_LAYERS=N keeps the last N layers
-# un-checkpointed (trade HBM for MFU). Last-N: backward reaches them first, so peak HBM stays lower.
+# Layer-wise selective recompute: GC_SKIP_LAST_LAYERS=N keeps the last N layers un-checkpointed (trade HBM for MFU).
 _GC_SKIP_LAST = int(os.environ.get('GC_SKIP_LAST_LAYERS', '0'))
-if _GC_SKIP_LAST > 0:
-    print(f'[GC] Layer-wise selective recompute: skipping checkpoint on last {_GC_SKIP_LAST} layers')
 
 def chunked_lm_head_cross_entropy(
     hidden_states: torch.Tensor,
@@ -190,7 +180,6 @@ try:
     )
     flash_attn_func = _npu_flash_attn_func
     flash_attn_varlen_func = _npu_flash_attn_varlen_func
-    print("[NPU] Using native transformers.integrations.npu_flash_attention for flash_attn_func")
 except ImportError:
     pass
 
