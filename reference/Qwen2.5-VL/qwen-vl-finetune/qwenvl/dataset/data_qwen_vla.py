@@ -22,10 +22,7 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 from PIL import Image
-try:
-    from decord import VideoReader
-except ImportError:  # no aarch64 wheels; unused on the image-only VLA path
-    VideoReader = None
+from decord import VideoReader
 # from torchcodec.decoders import VideoDecoder  # Commented out due to compatibility issues
 import transformers
 

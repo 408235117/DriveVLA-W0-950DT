@@ -1,5 +1,4 @@
 import math
-import os
 
 import numpy as np
 import torch
@@ -22,7 +21,7 @@ class RossStableDiffusionXOmni(nn.Module):
         z_channel,
         mlp_depth,
         n_patches=576,
-        negative_prompt_path=os.path.join(os.path.dirname(__file__), "negative_prompt_sd15.pt"),
+        negative_prompt_path="/mnt/vdb1/yingyan.li/repo/VLA/reference/transformers/src/transformers/models/qwen2_5_vl/modeling_ross/negative_prompt_sd15.pt",
     ):
         super().__init__()
         self.ln_pre = nn.LayerNorm(z_channel, elementwise_affine=False)
@@ -74,11 +73,10 @@ class RossStableDiffusionXOmni(nn.Module):
         noisy_model_input = self.noise_scheduler.add_noise(target, noise, timesteps)
 
         # Obtain hidden states
-        encoder_hidden_states = torch.load(self.negative_prompt_path, map_location="cpu", weights_only=False).to(target.device).to(target.dtype)
+        encoder_hidden_states = torch.load(self.negative_prompt_path).to(target.device).to(target.dtype)
         encoder_hidden_states = encoder_hidden_states.repeat(bsz, 1, 1)
 
         # interpolate
-        z = z.contiguous()
         if z.shape[2] != noisy_model_input.shape[2] or z.shape[3] != noisy_model_input.shape[3]:
             z = F.interpolate(z, size=noisy_model_input.shape[-2:], mode="bilinear").contiguous()
         _, _, z_h, z_w = z.shape
@@ -189,7 +187,7 @@ class RossStableDiffusionXOmni(nn.Module):
 
         # 0. Obtain hidden states
         # 0.1 Negative prompt embeddings
-        prompt_embeds = torch.load(self.negative_prompt_path, map_location="cpu", weights_only=False).to(z.device).to(z.dtype).repeat(z.shape[0], 1, 1)
+        prompt_embeds = torch.load(self.negative_prompt_path).to(z.device).to(z.dtype).repeat(z.shape[0], 1, 1)
 
         # 4. Prepare timesteps
         timesteps, num_inference_steps = retrieve_timesteps(

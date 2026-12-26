@@ -10,11 +10,6 @@ import pathlib
 import pickle
 from pathlib import Path
 import torch
-
-try:  # registers the "npu" backend on Ascend; ImportError on CUDA-only hosts
-    import torch_npu  # noqa: F401
-except ImportError:
-    pass
 import transformers
 from typing import Dict
 from collections import defaultdict
@@ -44,7 +39,7 @@ from reference.transformers.src.transformers.models.qwen2_5_vl.modeling_qwen2_5_
     Qwen2_5_VLForConditionalGenerationROSS,
 )
 
-from reference.transformers.src.transformers.trainer import Trainer, TrainerCallback
+from reference.transformers.src.transformers.trainer import Trainer
 
 
 
@@ -63,11 +58,6 @@ sys.path.append(str(qwen_vl_path / "qwenvl" / "utils"))
 from token_utils import smart_load_model_and_tokenizer, prepare_action_tokenizer_mapping, check_and_add_vla_tokens
 
 local_rank = None
-
-
-def npu_fa2_available() -> bool:
-    """Whether the vendored Ascend FA2 adapter can run on this process."""
-    return hasattr(torch, "npu") and torch.npu.is_available()
 
 
 class RossTrainer(Trainer):
@@ -112,38 +102,7 @@ class RossTrainer(Trainer):
             self._log_mean_and_reset()
 
         return loss
-
-
-class SkipLastLayersCheckpointCallback(TrainerCallback):
-    """Keep the last N decoder layers out of gradient checkpointing."""
-
-    def __init__(self, n: int):
-        self.n = max(0, int(n))
-
-    def on_train_begin(self, args, state, control, model=None, **kwargs):
-        if self.n <= 0 or model is None:
-            return
-        module = model
-        layers = None
-        for _ in range(6):
-            language_model = getattr(getattr(module, "model", module), "language_model", None)
-            if language_model is not None and hasattr(language_model, "layers"):
-                layers = language_model.layers
-                break
-            if hasattr(module, "module"):
-                module = module.module
-            else:
-                break
-        if layers is None:
-            rank0_print("[gc] skip-last: could not locate decoder layers")
-            return
-        count = min(self.n, len(layers))
-        for layer in layers[-count:]:
-            if hasattr(layer, "gradient_checkpointing"):
-                layer.gradient_checkpointing = False
-        rank0_print(f"[gc] skipping checkpoint on last {count}/{len(layers)} decoder layers")
-
-
+    
 def rank0_print(*args):
     if local_rank == 0:
         print(*args)
@@ -151,10 +110,7 @@ def rank0_print(*args):
 def safe_save_model_for_hf_trainer(trainer: transformers.Trainer, output_dir: str):
     """Collects the state dict and dump to disk."""
     if trainer.deepspeed:
-        if hasattr(torch, "npu") and torch.npu.is_available():
-            torch.npu.synchronize()
-        elif torch.cuda.is_available():
-            torch.cuda.synchronize()
+        torch.cuda.synchronize()
         trainer.save_model(output_dir)
         return
 
@@ -169,76 +125,32 @@ def setup_vla_model_and_tokenizer(model_args, training_args):
     Complete VLA model setup: load model, configure training parameters, and set up tokenizer
     """
     
-    import json as _json
-    _cfg_path = os.path.join(model_args.model_name_or_path, "config.json")
-    _family = "qwen25"
-    if os.path.exists(_cfg_path):
-        with open(_cfg_path) as _cfg_f:
-            if _json.load(_cfg_f).get("model_type") == "qwen3_vl":
-                _family = "qwen3vl"
-    model_type = "qwen3vl_ross" if _family == "qwen3vl" else "qwen2.5vl_ross"
-    rank0_print(f"[model] backbone family: {_family}")
+    model_type = "qwen2.5vl_ross"
+
+    model_class = Qwen2_5_VLForConditionalGenerationROSS
 
     tokenizer = AutoTokenizer.from_pretrained(model_args.model_name_or_path)
 
-    if _family == "qwen3vl":
-        from reference.transformers.src.transformers.models.qwen3_vl.configuration_qwen3_vl import (
-            Qwen3VLConfig,
+    base_cfg = Qwen2_5_VLConfig.from_pretrained(
+            model_args.model_name_or_path, trust_remote_code=True
+    )
+    if "enable_ross" in base_cfg.to_dict().keys():
+        ross_cfg = Qwen2_5_VLConfigROSS(
+                **base_cfg.to_dict(),
         )
-        from reference.transformers.src.transformers.models.qwen3_vl.modeling_qwen3_vl_ross import (
-            Qwen3VLConfigROSS,
-            Qwen3VLForConditionalGenerationROSS,
-        )
-        from reference.transformers.src.transformers.models.qwen3_vl.processing_qwen3_vl import (
-            Qwen3VLProcessor,
-        )
-
-        model_class = Qwen3VLForConditionalGenerationROSS
-        base_cfg = Qwen3VLConfig.from_pretrained(
-                model_args.model_name_or_path, trust_remote_code=True
-        )
-        cfg_kwargs = base_cfg.to_dict()
-        if "enable_ross" in cfg_kwargs:
-            ross_cfg = Qwen3VLConfigROSS(**cfg_kwargs)
-        else:
-            ross_cfg = Qwen3VLConfigROSS(
-                **cfg_kwargs,
+    else:
+        ross_cfg = Qwen2_5_VLConfigROSS(
+                **base_cfg.to_dict(),
                 enable_ross=True,
                 extract_image_hidden=True,
                 extract_action_hidden=True,
                 sd_model_path=model_args.sd_model_path,
             )
-        use_npu_fa2 = os.getenv("ROSS_NPU_FA2", "0") == "1"
-        if use_npu_fa2 and npu_fa2_available():
-            attn_impl = "flash_attention_2"
-            rank0_print("[device] Qwen3-VL NPU FA2: enabled")
-        else:
-            attn_impl = "sdpa"
-            if use_npu_fa2:
-                rank0_print("[device] Qwen3-VL NPU FA2 unavailable; using sdpa")
-    else:
-        model_class = Qwen2_5_VLForConditionalGenerationROSS
-        base_cfg = Qwen2_5_VLConfig.from_pretrained(
-                model_args.model_name_or_path, trust_remote_code=True
-        )
-        if "enable_ross" in base_cfg.to_dict().keys():
-            ross_cfg = Qwen2_5_VLConfigROSS(
-                    **base_cfg.to_dict(),
-            )
-        else:
-            ross_cfg = Qwen2_5_VLConfigROSS(
-                    **base_cfg.to_dict(),
-                    enable_ross=True,
-                    extract_image_hidden=True,
-                    extract_action_hidden=True,
-                    sd_model_path=model_args.sd_model_path,
-                )
-        attn_impl = "flash_attention_2"
     model = model_class.from_pretrained(
             model_args.model_name_or_path,
             config=ross_cfg,
             cache_dir=training_args.cache_dir,
-            attn_implementation=attn_impl,
+            attn_implementation="flash_attention_2",
             torch_dtype=(torch.bfloat16 if training_args.bf16 else None),
             trust_remote_code=True,
     )
@@ -251,22 +163,11 @@ def setup_vla_model_and_tokenizer(model_args, training_args):
     model.denoiser.unet.train()
     model.denoiser.unet.requires_grad_(True)
 
-    from reference.transformers.src.transformers.models.qwen2_5_vl import npu_fused_ops
-    npu_fused_ops.probe_backward_support(int(os.environ.get("LOCAL_RANK", 0)))
-    fused_blocks = npu_fused_ops.fuse_unet_group_norm_silu(model.denoiser.unet)
-    rank0_print(f"[fused] backward support: {npu_fused_ops.backward_status()}")
-    rank0_print(f"[fused] ResNet GN+SiLU blocks fused: {fused_blocks}")
-
     tokenizer, model, _ = check_and_add_vla_tokens(tokenizer, model)
     
     rank0_print(f"Loaded {model_class.__name__} from {model_args.model_name_or_path}")
 
-    if _family == "qwen3vl":
-        image_processor = Qwen3VLProcessor.from_pretrained(
-            model_args.model_name_or_path
-        ).image_processor
-    else:
-        image_processor = AutoProcessor.from_pretrained(model_args.model_name_or_path).image_processor
+    image_processor = AutoProcessor.from_pretrained(model_args.model_name_or_path).image_processor
 
     tokenizer.model_max_length = training_args.model_max_length
     tokenizer.padding_side = "right"
@@ -411,10 +312,6 @@ def train():
         **data_module
     )
     
-    gc_skip = int(os.getenv("ROSS_GC_SKIP_LAST_LAYERS", "0"))
-    if gc_skip > 0:
-        trainer.add_callback(SkipLastLayersCheckpointCallback(gc_skip))
-
     # Print dataloader len
     if torch.distributed.get_rank() == 0:
         rank0_print(f"dataloader len:")
@@ -433,16 +330,18 @@ def train():
         rank0_print("Starting training from scratch...")
         trainer.train()
     
+    # Save final model
     trainer.save_state()
-
-    if os.getenv("ROSS_SAVE_MODEL", "1") == "1":
-        if hasattr(data_args, "image_processor"):
-            data_args.image_processor.save_pretrained(training_args.output_dir)
-        tokenizer.save_pretrained(training_args.output_dir)
-        model.config.use_cache = True
-        safe_save_model_for_hf_trainer(trainer=trainer, output_dir=training_args.output_dir)
-    else:
-        rank0_print("[save] ROSS_SAVE_MODEL=0; skipped model/tokenizer checkpoint")
+    
+    # Save image processor
+    if hasattr(data_args, 'image_processor'):
+        data_args.image_processor.save_pretrained(training_args.output_dir)
+    
+    # Save tokenizer (with new VLA tokens)
+    tokenizer.save_pretrained(training_args.output_dir)
+    
+    model.config.use_cache = True
+    safe_save_model_for_hf_trainer(trainer=trainer, output_dir=training_args.output_dir)
     
     rank0_print("="*50)
     rank0_print("Training completed successfully!")
