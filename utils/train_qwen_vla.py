@@ -5,11 +5,58 @@ Combines Qwen-VL's multimodal capabilities with VLA action prediction
 """
 import os
 import sys
+import time
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+
+def _deterministic_requested(argv):
+    for i, arg in enumerate(argv):
+        if arg == "--deterministic":
+            if i + 1 < len(argv):
+                nxt = argv[i + 1].strip().lower()
+                if nxt in {"true", "1", "yes"}:
+                    return True
+                if nxt in {"false", "0", "no"}:
+                    return False
+            return True
+        if arg.startswith("--deterministic="):
+            return arg.split("=", 1)[1].strip().lower() in {"true", "1", "yes"}
+    return False
+
+
+_NPU_DETERMINISTIC_ENV = {
+    "HCCL_DETERMINISTIC": "TRUE",
+    "INF_NAN_MODE_ENABLE": "1",
+    "CLOSE_MATMUL_K_SHIFT": "1",
+    "ATB_MATMUL_SHUFFLE_K_ENABLE": "0",
+    "ACL_OP_DETERMINISTIC": "1",
+    "TASK_QUEUE_ENABLE": "0",
+    "FLAGS_npu_storage_format": "0",
+}
+
+if _deterministic_requested(sys.argv):
+    for _key, _value in _NPU_DETERMINISTIC_ENV.items():
+        os.environ.setdefault(_key, _value)
+
 import logging
 import pathlib
+import random as _random
 import pickle
 from pathlib import Path
+import numpy as _np
 import torch
+
+try:  # registers the "npu" backend on Ascend; ImportError on CUDA-only hosts
+    import torch_npu  # noqa: F401
+except ImportError:
+    pass
+
+from drivevla_ross.npu import apply_npu_kernel_patches
+apply_npu_kernel_patches()
+
 import transformers
 from typing import Dict
 from collections import defaultdict
@@ -31,15 +78,14 @@ from transformers import (
     Qwen2_5_VLConfig,
     AutoTokenizer,
     AutoProcessor,
-
+    Trainer,
+    TrainerCallback,
 )
 
-from reference.transformers.src.transformers.models.qwen2_5_vl.modeling_qwen2_5_vl_ross import (
-    Qwen2_5_VLConfigROSS, 
+from drivevla_ross.qwen2_5_vl_ross import (
+    Qwen2_5_VLConfigROSS,
     Qwen2_5_VLForConditionalGenerationROSS,
 )
-
-from reference.transformers.src.transformers.trainer import Trainer
 
 
 
@@ -58,6 +104,11 @@ sys.path.append(str(qwen_vl_path / "qwenvl" / "utils"))
 from token_utils import smart_load_model_and_tokenizer, prepare_action_tokenizer_mapping, check_and_add_vla_tokens
 
 local_rank = None
+
+
+def npu_fa2_available() -> bool:
+    """Whether NPU FA2 is available on this process."""
+    return hasattr(torch, "npu") and torch.npu.is_available()
 
 
 class RossTrainer(Trainer):
@@ -83,11 +134,23 @@ class RossTrainer(Trainer):
         self._acc_n = 0
 
     def training_step(self, model, inputs, num_items_in_batch=None):
+        t0 = time.perf_counter() if _STEP_TIMING else None
         loss = super().training_step(model, inputs, num_items_in_batch)
 
         # 累积 forward 写入的 _last_logs
         logs = getattr(model, "_last_logs", None)
         if logs:
+            if _STEP_TIMING:
+                _device_synchronize()
+                step_s = time.perf_counter() - t0
+                logs["step_time_s"] = step_s
+                logs["samples_per_s"] = (
+                    float(self.args.per_device_train_batch_size * self.args.world_size)
+                    / max(step_s, 1e-9)
+                )
+            ids = inputs.get("input_ids") if isinstance(inputs, dict) else None
+            if isinstance(ids, torch.Tensor) and ids.dim() >= 2:
+                logs["seq_len"] = float(ids.shape[-1])
             for k, v in logs.items():
                 try:
                     self._acc_sum[k] += float(v)
@@ -102,15 +165,109 @@ class RossTrainer(Trainer):
             self._log_mean_and_reset()
 
         return loss
-    
+
+
+class SkipLastLayersCheckpointCallback(TrainerCallback):
+    """Keep the last N decoder layers out of gradient checkpointing."""
+
+    def __init__(self, n: int):
+        self.n = max(0, int(n))
+
+    def on_train_begin(self, args, state, control, model=None, **kwargs):
+        if self.n <= 0 or model is None:
+            return
+        module = model
+        layers = None
+        for _ in range(6):
+            language_model = getattr(getattr(module, "model", module), "language_model", None)
+            if language_model is not None and hasattr(language_model, "layers"):
+                layers = language_model.layers
+                break
+            if hasattr(module, "module"):
+                module = module.module
+            else:
+                break
+        if layers is None:
+            rank0_print("[gc] skip-last: could not locate decoder layers")
+            return
+        count = min(self.n, len(layers))
+        for layer in layers[-count:]:
+            if hasattr(layer, "gradient_checkpointing"):
+                layer.gradient_checkpointing = False
+        rank0_print(f"[gc] skipping checkpoint on last {count}/{len(layers)} decoder layers")
+
+
 def rank0_print(*args):
     if local_rank == 0:
         print(*args)
 
+
+def _device_manual_seed_all(seed: int) -> None:
+    if hasattr(torch, "npu") and torch.npu.is_available():
+        torch.npu.manual_seed_all(seed)
+    elif torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def _device_synchronize() -> None:
+    if hasattr(torch, "npu") and torch.npu.is_available():
+        torch.npu.synchronize()
+    elif torch.cuda.is_available():
+        torch.cuda.synchronize()
+
+
+_STEP_TIMING = os.getenv("ROSS_STEP_TIMING", "1") == "1"
+
+
+def set_reproducibility(seed: int, deterministic: bool = False) -> int:
+    """Seed all RNGs and, when requested, enable deterministic execution."""
+    os.environ.setdefault("PYTHONHASHSEED", str(seed))
+    _random.seed(seed)
+    _np.random.seed(seed)
+    torch.manual_seed(seed)
+    _device_manual_seed_all(seed)
+
+    if deterministic:
+        # Strict mode: fail loudly instead of silently using a non-deterministic
+        # kernel (e.g. attention backward / cuBLAS without a fixed workspace).
+        torch.use_deterministic_algorithms(True, warn_only=False)
+        if hasattr(torch, "npu") and torch.npu.is_available():
+            try:
+                torch.npu.conv.allow_hf32 = False
+                torch.npu.matmul.allow_hf32 = False
+            except Exception as exc:
+                rank0_print(f"[Reproducibility] failed to disable NPU HF32: {exc!r}")
+            for key, value in _NPU_DETERMINISTIC_ENV.items():
+                os.environ.setdefault(key, value)
+        else:
+            torch.backends.cudnn.deterministic = True
+            torch.backends.cudnn.benchmark = False
+            torch.backends.cuda.matmul.allow_tf32 = False
+            torch.backends.cudnn.allow_tf32 = False
+            os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+            os.environ.setdefault("NCCL_DETERMINISTIC", "TRUE")
+    return seed
+
+
+def disable_model_dropout(model: torch.nn.Module) -> int:
+    """Set every Dropout module's probability to zero."""
+    n = 0
+    for _, module in model.named_modules():
+        if isinstance(module, torch.nn.modules.dropout._DropoutNd):
+            if module.p != 0.0:
+                module.p = 0.0
+                n += 1
+    rank0_print(f"[Reproducibility] disabled {n} Dropout modules")
+    return n
+
+
 def safe_save_model_for_hf_trainer(trainer: transformers.Trainer, output_dir: str):
     """Collects the state dict and dump to disk."""
     if trainer.deepspeed:
-        torch.cuda.synchronize()
+        if hasattr(torch, "npu") and torch.npu.is_available():
+            torch.npu.synchronize()
+        elif torch.cuda.is_available():
+            torch.cuda.synchronize()
         trainer.save_model(output_dir)
         return
 
@@ -125,49 +282,113 @@ def setup_vla_model_and_tokenizer(model_args, training_args):
     Complete VLA model setup: load model, configure training parameters, and set up tokenizer
     """
     
-    model_type = "qwen2.5vl_ross"
-
-    model_class = Qwen2_5_VLForConditionalGenerationROSS
+    import json as _json
+    _cfg_path = os.path.join(model_args.model_name_or_path, "config.json")
+    _family = "qwen25"
+    if os.path.exists(_cfg_path):
+        with open(_cfg_path) as _cfg_f:
+            if _json.load(_cfg_f).get("model_type") == "qwen3_vl":
+                _family = "qwen3vl"
+    model_type = "qwen3vl_ross" if _family == "qwen3vl" else "qwen2.5vl_ross"
+    rank0_print(f"[model] backbone family: {_family}")
 
     tokenizer = AutoTokenizer.from_pretrained(model_args.model_name_or_path)
 
-    base_cfg = Qwen2_5_VLConfig.from_pretrained(
-            model_args.model_name_or_path, trust_remote_code=True
-    )
-    if "enable_ross" in base_cfg.to_dict().keys():
-        ross_cfg = Qwen2_5_VLConfigROSS(
-                **base_cfg.to_dict(),
+    if _family == "qwen3vl":
+        from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLConfig
+        from transformers.models.qwen3_vl.processing_qwen3_vl import Qwen3VLProcessor
+        from drivevla_ross.qwen3_vl_ross import (
+            Qwen3VLConfigROSS,
+            Qwen3VLForConditionalGenerationROSS,
         )
-    else:
-        ross_cfg = Qwen2_5_VLConfigROSS(
-                **base_cfg.to_dict(),
+
+        model_class = Qwen3VLForConditionalGenerationROSS
+        base_cfg = Qwen3VLConfig.from_pretrained(
+                model_args.model_name_or_path, trust_remote_code=True
+        )
+        cfg_kwargs = base_cfg.to_dict()
+        if "enable_ross" in cfg_kwargs:
+            ross_cfg = Qwen3VLConfigROSS(**cfg_kwargs)
+        else:
+            ross_cfg = Qwen3VLConfigROSS(
+                **cfg_kwargs,
                 enable_ross=True,
                 extract_image_hidden=True,
                 extract_action_hidden=True,
                 sd_model_path=model_args.sd_model_path,
             )
+        use_npu_fa2 = os.getenv("ROSS_NPU_FA2", "0") == "1"
+        if use_npu_fa2 and npu_fa2_available():
+            attn_impl = "flash_attention_2"
+            rank0_print("[device] Qwen3-VL NPU FA2: enabled")
+        else:
+            attn_impl = "sdpa"
+            if use_npu_fa2:
+                rank0_print("[device] Qwen3-VL NPU FA2 unavailable; using sdpa")
+    else:
+        model_class = Qwen2_5_VLForConditionalGenerationROSS
+        base_cfg = Qwen2_5_VLConfig.from_pretrained(
+                model_args.model_name_or_path, trust_remote_code=True
+        )
+        if "enable_ross" in base_cfg.to_dict().keys():
+            ross_cfg = Qwen2_5_VLConfigROSS(
+                    **base_cfg.to_dict(),
+            )
+        else:
+            ross_cfg = Qwen2_5_VLConfigROSS(
+                    **base_cfg.to_dict(),
+                    enable_ross=True,
+                    extract_image_hidden=True,
+                    extract_action_hidden=True,
+                    sd_model_path=model_args.sd_model_path,
+                )
+        attn_impl = "flash_attention_2"
+    if training_args.bf16:
+        load_dtype = torch.bfloat16
+    elif training_args.fp16:
+        load_dtype = torch.float16
+    else:
+        load_dtype = torch.float32
     model = model_class.from_pretrained(
             model_args.model_name_or_path,
             config=ross_cfg,
             cache_dir=training_args.cache_dir,
-            attn_implementation="flash_attention_2",
-            torch_dtype=(torch.bfloat16 if training_args.bf16 else None),
+            attn_implementation=attn_impl,
+            torch_dtype=load_dtype,
             trust_remote_code=True,
     )
     from diffusers import AutoencoderKL
-    from reference.transformers.src.transformers.models.qwen2_5_vl.modeling_ross.unet_2d_condition import UNet2DConditionModel   
+    from drivevla_ross.denoiser_sd import UNet2DConditionModel
     model.vae = AutoencoderKL.from_pretrained(model_args.sd_model_path.replace("/unet", "/vae"), torch_dtype=model.dtype)
     model.vae.eval()
     model.vae.requires_grad_(False)
     model.denoiser.unet = UNet2DConditionModel.from_pretrained(model_args.sd_model_path, torch_dtype=model.dtype)
     model.denoiser.unet.train()
     model.denoiser.unet.requires_grad_(True)
+    # These raw Parameters are absent from the Qwen checkpoint. HF's
+    # low_cpu_mem_usage path materializes missing tensors without running the
+    # constructor defaults, so restore the intended zero initialization.
+    with torch.no_grad():
+        model.denoiser.pos_embed.zero_()
+        model.denoiser.factor.zero_()
+        model.denoiser.factor_a.zero_()
 
     tokenizer, model, _ = check_and_add_vla_tokens(tokenizer, model)
+
+    if bool(getattr(model_args, "deterministic", False)):
+        _seed = int(getattr(training_args, "seed", 42))
+        set_reproducibility(_seed, deterministic=True)
+        disable_model_dropout(model)
+        rank0_print(f"[Reproducibility] seed={_seed} deterministic=True")
     
     rank0_print(f"Loaded {model_class.__name__} from {model_args.model_name_or_path}")
 
-    image_processor = AutoProcessor.from_pretrained(model_args.model_name_or_path).image_processor
+    if _family == "qwen3vl":
+        image_processor = Qwen3VLProcessor.from_pretrained(
+            model_args.model_name_or_path
+        ).image_processor
+    else:
+        image_processor = AutoProcessor.from_pretrained(model_args.model_name_or_path).image_processor
 
     tokenizer.model_max_length = training_args.model_max_length
     tokenizer.padding_side = "right"
@@ -234,7 +455,7 @@ def setup_vla_model_and_tokenizer(model_args, training_args):
         print(f"[PARAM] total={tot/1e6:.1f}M, trainable={trn/1e6:.1f}M")
 
     # 粗估初始化上界（单卡、ZeRO-3 之前）
-    bytes_per_param = 2   # bf16 权重
+    bytes_per_param = 4 if model.dtype == torch.float32 else 2
     adam_state = 16       # Adam m,v 各 8B
     master_fp32 = 4       # FP32 master
     rough = trn*(bytes_per_param+adam_state+master_fp32)/(1024**3)
@@ -284,6 +505,16 @@ def train():
     
     local_rank = training_args.local_rank
     os.makedirs(training_args.output_dir, exist_ok=True)
+
+    _det = bool(getattr(model_args, "deterministic", False))
+    if _det:
+        _seed = int(getattr(training_args, "seed", 42))
+        os.environ.setdefault("PYTHONHASHSEED", str(_seed))
+        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+        os.environ.setdefault("NCCL_DETERMINISTIC", "TRUE")
+        os.environ.setdefault("HCCL_DETERMINISTIC", "TRUE")
+        set_reproducibility(_seed, deterministic=False)
+        rank0_print(f"[Reproducibility] pre-model seed={_seed} deterministic={_det}")
     
     rank0_print("="*50)
     rank0_print("Qwen-VL VLA Training Setup")
@@ -312,6 +543,10 @@ def train():
         **data_module
     )
     
+    gc_skip = int(os.getenv("ROSS_GC_SKIP_LAST_LAYERS", "0"))
+    if gc_skip > 0:
+        trainer.add_callback(SkipLastLayersCheckpointCallback(gc_skip))
+
     # Print dataloader len
     if torch.distributed.get_rank() == 0:
         rank0_print(f"dataloader len:")
@@ -330,18 +565,16 @@ def train():
         rank0_print("Starting training from scratch...")
         trainer.train()
     
-    # Save final model
     trainer.save_state()
-    
-    # Save image processor
-    if hasattr(data_args, 'image_processor'):
-        data_args.image_processor.save_pretrained(training_args.output_dir)
-    
-    # Save tokenizer (with new VLA tokens)
-    tokenizer.save_pretrained(training_args.output_dir)
-    
-    model.config.use_cache = True
-    safe_save_model_for_hf_trainer(trainer=trainer, output_dir=training_args.output_dir)
+
+    if os.getenv("ROSS_SAVE_MODEL", "1") == "1":
+        if hasattr(data_args, "image_processor"):
+            data_args.image_processor.save_pretrained(training_args.output_dir)
+        tokenizer.save_pretrained(training_args.output_dir)
+        model.config.use_cache = True
+        safe_save_model_for_hf_trainer(trainer=trainer, output_dir=training_args.output_dir)
+    else:
+        rank0_print("[save] ROSS_SAVE_MODEL=0; skipped model/tokenizer checkpoint")
     
     rank0_print("="*50)
     rank0_print("Training completed successfully!")
