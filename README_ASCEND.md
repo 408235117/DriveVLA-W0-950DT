@@ -284,7 +284,7 @@ BATCH_SIZE=4 GC_SKIP_LAST_LAYERS=8 MAX_STEPS=4 RUN_INFERENCE=0 \
 
 | 产品 | 服务器 | TPS(samples/s) | 单步耗时 | init loss | final loss |
 |---|---|---|---|---|---|
-| Ascend 950DT | A5 | 1.297 | 6.2 s | 8.9694 | 7.4105 |
+| Ascend 950DT | A5 | 0.168 | 5.68 s | 9.0649 | 7.9707 |
 | 竞品 | — | 0.5 | 16.0 s | 9.0517 | 8.0743 |
 
 > 竞品为 8 卡 GPU，同配置（fp32 / bs1 / 50 步 / seed=42）。
