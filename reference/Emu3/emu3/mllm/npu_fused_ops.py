@@ -14,16 +14,9 @@ except ImportError:
 
 _NPU_ADD_RMSNORM = os.environ.get('EMU3_NPU_ADD_RMSNORM', '1') == '1'
 
-
-def _npu_ready(op_name):
-    if torch_npu is None or not hasattr(torch, "npu") or not torch.npu.is_available():
-        return False
-    return hasattr(torch_npu, op_name)
-
-
-def _npu_tensor(x):
-    """True only when x is a tensor resident on the NPU."""
-    return torch.is_tensor(x) and x.device.type == "npu"
+# Rank-0 only: print switch state once (avoids per-rank banner spam in DDP).
+if os.environ.get('LOCAL_RANK', '0') == '0':
+    print(f'[Emu3] EMU3_NPU_ADD_RMSNORM={_NPU_ADD_RMSNORM:d} (1=fused add+rms_norm kernel, 0=torch add+rmsnorm)')
 
 
 def fused_add_rms_norm(x, residual, weight, eps):
@@ -32,10 +25,9 @@ def fused_add_rms_norm(x, residual, weight, eps):
     Returns (normed_output, residual_out), or None if not enabled.
     """
     try:
-        import torch_npu
         if not _NPU_ADD_RMSNORM or \
-           not _npu_tensor(x) or \
-           not _npu_ready("npu_add_rms_norm_v2_functional") or \
+           not (torch.is_tensor(x) and x.device.type == "npu") or \
+           torch_npu is None or not hasattr(torch_npu, "npu_add_rms_norm_v2_functional") or \
            not hasattr(torch.ops.npu, "npu_rms_norm_backward"):
             return None
         return _FusedAddRMSNorm.apply(x, residual, weight, eps)

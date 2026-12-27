@@ -274,6 +274,8 @@ BATCH_SIZE=4 GC_SKIP_LAST_LAYERS=8 MAX_STEPS=4 RUN_INFERENCE=0 \
 
 > TPS = tokens_per_step / iteration_time, tokens_per_step = batch_size × seq_len × world_size
 
+> 注：A5（950DT）bs32 为显存摸高最佳实践——显存占用接近上限，故关闭 `overlap_comm` 与每步 `empty_cache`（`EMPTY_CACHE_STEPS=0`），以减少显存抖动引入的额外时延。
+
 #### loss 精度对齐
 
 配置：fp32、bs1、50步、seed=42（`LOSS_EVAL=1 bash test/train_base_ar_withou_moe.sh`）。两侧超参完全一致，仅机型固有项不同。
@@ -286,21 +288,6 @@ BATCH_SIZE=4 GC_SKIP_LAST_LAYERS=8 MAX_STEPS=4 RUN_INFERENCE=0 \
 | 竞品 | — | 0.5 | 16.0 s | 9.0517 | 8.0743 |
 
 > 竞品为 8 卡 GPU，同配置（fp32 / bs1 / 50 步 / seed=42）。
-
-结论：
-
-1. **init loss 对齐（差 0.9%）**，两侧均平滑单调下降，前向/反向数学正确。
-2. **950DT 单步比竞品快 2.6×**（308.5s vs 799.7s，同为 fp32）。
-3. 融合算子全关时 950DT 与竞品前向数学一致。
-4. **可复现**：`--deterministic` 下两次独立运行的逐步 loss 与每 batch data_hash **逐位一致**（train_loss 均值一致到 15 位有效数字），NPU 侧无随机性 bug。
-
-> 注意：性能组（bf16 / bs32 / 融合全开）与精度组（fp32 / bs1 / 融合全关）的 loss 数值不可相互比较，配置不同。
-
----
-
-### 变更
-
-详见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 

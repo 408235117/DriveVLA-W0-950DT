@@ -75,11 +75,10 @@ class FusedChunkedLinearCrossEntropy(torch.autograd.Function):
             nll = nll * w
 
         mask = labels != ignore_index
-        n_valid = mask.sum()
         if weight is not None:
             denom = torch.where(mask, w, torch.zeros_like(w)).sum().clamp(min=1).to(nll.dtype)
         else:
-            denom = n_valid.clamp(min=1).to(nll.dtype)
+            denom = mask.sum().clamp(min=1).to(nll.dtype)
         loss = torch.where(mask, nll, torch.zeros_like(nll)).sum() / denom
 
         # Save hidden_states (original shape) + lse; logits recomputed in backward.

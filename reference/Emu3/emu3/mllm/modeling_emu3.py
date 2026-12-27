@@ -33,20 +33,31 @@ from torch import nn
 from torch.nn import BCEWithLogitsLoss, CrossEntropyLoss, MSELoss
 
 
+# Print switch state once on rank 0 only (avoids per-rank banner spam in DDP).
+_EMU3_RANK0 = os.environ.get('LOCAL_RANK', '0') == '0'
+
 # Fused chunked lm_head + CE: 1-pass online lse + Liger backward, no full [N,V] logits. Env flag _FUSED_CE.
 _FUSED_CE = os.environ.get('EMU3_FUSED_CE', '1') == '1'
 if _FUSED_CE:
     from emu3.mllm.fused_chunked_ce import fused_chunked_linear_cross_entropy
+if _EMU3_RANK0:
+    print(f'[Emu3] EMU3_FUSED_CE={_FUSED_CE:d} (1=fused 1-pass lse+Liger bwd, 0=two-pass chunked CE)')
 
 # Fused gate/up: merge [W_gate; W_up] into one MatMul then npu_swiglu (no Cat). Env flag _FUSED_GATEUP.
 _FUSED_GATEUP = os.environ.get('EMU3_FUSED_GATEUP', '1') == '1'
+if _EMU3_RANK0:
+    print(f'[Emu3] EMU3_FUSED_GATEUP={_FUSED_GATEUP:d} (1=merged MatMul+npu_swiglu, 0=separate proj)')
 
 _NPU_RMSNORM = os.environ.get('EMU3_NPU_RMSNORM', '1') == '1'
 _NPU_ROPE = os.environ.get('EMU3_NPU_ROPE', '1') == '1'
 _NPU_SWIGLU = os.environ.get('EMU3_NPU_SWIGLU', '1') == '1'
+if _EMU3_RANK0:
+    print(f'[Emu3] EMU3_NPU_RMSNORM={_NPU_RMSNORM:d} EMU3_NPU_ROPE={_NPU_ROPE:d} EMU3_NPU_SWIGLU={_NPU_SWIGLU:d} (1=npu kernel, 0=torch fallback)')
 
 # Layer-wise selective recompute: GC_SKIP_LAST_LAYERS=N keeps the last N layers un-checkpointed (trade HBM for MFU).
 _GC_SKIP_LAST = int(os.environ.get('GC_SKIP_LAST_LAYERS', '0'))
+if _EMU3_RANK0 and _GC_SKIP_LAST > 0:
+    print(f'[Emu3] GC_SKIP_LAST_LAYERS={_GC_SKIP_LAST} (last {_GC_SKIP_LAST} layer(s) skip checkpoint)')
 
 def chunked_lm_head_cross_entropy(
     hidden_states: torch.Tensor,
@@ -180,6 +191,8 @@ try:
     )
     flash_attn_func = _npu_flash_attn_func
     flash_attn_varlen_func = _npu_flash_attn_varlen_func
+    if _EMU3_RANK0:
+        print('[Emu3] flash_attn_func overridden by native transformers.integrations.npu_flash_attention (NPU)')
 except ImportError:
     pass
 
