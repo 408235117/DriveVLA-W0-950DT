@@ -314,21 +314,22 @@ Qwen3-VL 路径直接使用 NAVSIM（OpenScene v1.1 `trainval`）的日志和相
 ```shell
 export HF_ENDPOINT=https://hf-mirror.com
 export DATA_DIR=<NAVSIM 数据根目录>
+cd <DriveVLA-W0 代码目录>
 
 # 1) 相机图：下载 200 个 trainval shard 并解压到 $DATA_DIR/openscene-v1.1/sensor_blobs/trainval
-bash tools/pickle_gen/download_openscene_camera.sh --out $DATA_DIR
+bash tools/pickle_gen/download_openscene_camera.sh --out "$DATA_DIR"
 
 # 2) 场景日志元数据：解压得到 navsim_logs/trainval/*.pkl
 wget -c "$HF_ENDPOINT/datasets/OpenDriveLab/OpenScene/resolve/main/openscene-v1.1/openscene_metadata_trainval.tgz" \
-  -O $DATA_DIR/openscene_metadata_trainval.tgz
-tar -xzf $DATA_DIR/openscene_metadata_trainval.tgz -C $DATA_DIR
+  -O "$DATA_DIR/openscene_metadata_trainval.tgz"
+tar -xzf "$DATA_DIR/openscene_metadata_trainval.tgz" -C "$DATA_DIR"
 
 # 3) 直接由 NAVSIM 日志生成训练 pickle（含 action 归一化）
 python tools/pickle_gen/pickle_generation_navsim_mini.py \
-  --logs_dir <解压后的 navsim_logs/trainval> \
+  --logs_dir "$DATA_DIR/navsim_logs/trainval" \
   --scene_filter navtrain \
   --split trainval \
-  --output_dir $DATA_DIR \
+  --output_dir "$DATA_DIR" \
   --output_name navsim_trainval.pkl
 ```
 
@@ -348,15 +349,12 @@ python tools/pickle_gen/pickle_generation_navsim_mini.py \
 
 ### 5. 启动 NAVSIM SFT
 
-先设置路径变量：
+路径与运行环境配置统一由启动脚本管理：将示例配置复制为 `tests/local_paths.env` 后按需填写 `WEIGHTS_DIR` / `DATA_DIR`（启动脚本会自动 source；也可直接用命令行参数覆盖路径）。`env_npu.sh` 由启动脚本自动 source，无需要手动 export 环境变量。
 
 ```shell
-export CODE_DIR=<DriveVLA-W0 代码目录>
-export WEIGHTS_DIR=<权重根目录>
-export DATA_DIR=<NAVSIM 数据根目录>
-source /usr/local/Ascend/ascend-toolkit/set_env.sh
-export DEVICE=npu
-export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+cd <DriveVLA-W0 代码目录>
+cp tests/local_paths.env.example tests/local_paths.env
+# 编辑 tests/local_paths.env 中的 WEIGHTS_DIR / DATA_DIR
 ```
 
 权重准备见「[准备预训练权重](#准备预训练权重)」。
@@ -364,19 +362,27 @@ export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 1. 单机 8 卡正式 SFT：
 
    ```shell
-   cd $CODE_DIR
+   cd <DriveVLA-W0 代码目录>
 
    bash tests/train_qwen_vla_navsim.sh \
-     --model_name_or_path $WEIGHTS_DIR/Qwen3-VL-8B-Instruct \
-     --sd_model_path $WEIGHTS_DIR/stable-diffusion-v1-5 \
-     --data_path $DATA_DIR/navsim_trainval.pkl \
-     --data_root $DATA_DIR/openscene-v1.1/sensor_blobs/trainval \
-     --device npu --ngpus 8 \
+     --device npu --node 8 \
      --batch_size 24 --max_pixels 903168 \
      --max_steps 4000 --learning_rate 5e-5 --warmup_steps 50 \
      --logging_steps 10 \
      --save_model true --save_steps 2000 --save_total_limit 2 \
-     --output_dir $CODE_DIR/logs/qwen3vl8b_navsim_sft --exp_name run1
+     --output_dir logs/qwen3vl8b_navsim_sft --exp_name run1
+   ```
+
+   默认模型路径为 `$WEIGHTS_DIR/Qwen3-VL-8B-Instruct`、`$WEIGHTS_DIR/stable-diffusion-v1-5`，数据路径为 `$DATA_DIR/navsim_trainval.pkl` 和 `$DATA_DIR/openscene-v1.1/sensor_blobs/trainval`，可用对应命令行参数覆盖。
+
+2. 精度对齐（Qwen3-VL-2B，FP32 确定性）：
+
+   ```shell
+   cd <DriveVLA-W0 代码目录>
+
+   bash tests/train_qwen_vla_navsim_align.sh \
+     --node 8 --max_steps 1000 \
+     --output_dir logs/qwen3vl2b_fp32_det_align
    ```
 
 关键参数：
