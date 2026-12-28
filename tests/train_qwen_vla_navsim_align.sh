@@ -102,21 +102,31 @@ if [ -z "$DATA_ROOT" ] && [ -n "${DATA_DIR:-}" ]; then
   DATA_ROOT="$DATA_DIR/openscene-v1.1/sensor_blobs/trainval"
 fi
 
+need_value() {
+  local opt="$1"
+  shift
+  if [ "$#" -lt 1 ] || [ -z "${1:-}" ] || [[ "$1" == --* ]]; then
+    die "$opt requires a value"
+  fi
+}
+
 while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --model_name_or_path|--model) MODEL_NAME_OR_PATH="$2"; shift 2 ;;
-    --sd_model_path|--sd_model)   SD_MODEL_PATH="$2";      shift 2 ;;
-    --data_path|--data)           DATA_PATH="$2";          shift 2 ;;
-    --data_root|--cam)            DATA_ROOT="$2";          shift 2 ;;
-    --max_steps|--max_iter|--steps) STEPS="$2";            shift 2 ;;
-    --save_model)                 SAVE_MODEL="$2";         shift 2 ;;
-    --node|--ngpus)               NPUS="$2";               shift 2 ;;
-    --master_port|--port)         PORT="$2";               shift 2 ;;
-    --exp_name|--tag)             TAG="$2";                shift 2 ;;
-    --output_dir)                 OUT_DIR="$2";            shift 2 ;;
-    --deepspeed_config)           DS="$2";                 shift 2 ;;
+  _opt="$1"
+  shift
+  case "$_opt" in
+    --model_name_or_path|--model) need_value "$_opt" "$@"; MODEL_NAME_OR_PATH="$1"; shift ;;
+    --sd_model_path|--sd_model)   need_value "$_opt" "$@"; SD_MODEL_PATH="$1";      shift ;;
+    --data_path|--data)           need_value "$_opt" "$@"; DATA_PATH="$1";          shift ;;
+    --data_root|--cam)            need_value "$_opt" "$@"; DATA_ROOT="$1";          shift ;;
+    --max_steps|--max_iter|--steps) need_value "$_opt" "$@"; STEPS="$1";            shift ;;
+    --save_model)                 need_value "$_opt" "$@"; SAVE_MODEL="$1";         shift ;;
+    --node|--ngpus)               need_value "$_opt" "$@"; NPUS="$1";               shift ;;
+    --master_port|--port)         need_value "$_opt" "$@"; PORT="$1";               shift ;;
+    --exp_name|--tag)             need_value "$_opt" "$@"; TAG="$1";                shift ;;
+    --output_dir)                 need_value "$_opt" "$@"; OUT_DIR="$1";            shift ;;
+    --deepspeed_config)           need_value "$_opt" "$@"; DS="$1";                 shift ;;
     -h|--help)                    usage; exit 0 ;;
-    *) die "unknown option: $1 (see --help)" ;;
+    *) die "unknown option: $_opt (see --help)" ;;
   esac
 done
 

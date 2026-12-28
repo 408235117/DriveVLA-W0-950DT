@@ -149,48 +149,58 @@ MASTER_PORT="23458"
 
 ORIG_ARGS=("$@")
 
+need_value() {
+  local opt="$1"
+  shift
+  if [ "$#" -lt 1 ] || [ -z "${1:-}" ] || [[ "$1" == --* ]]; then
+    die "$opt requires a value"
+  fi
+}
+
 while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --model_name_or_path)    MODEL_NAME_OR_PATH="$2";    shift 2 ;;
-    --sd_model_path)         SD_MODEL_PATH="$2";         shift 2 ;;
-    --data_path)             DATA_PATH="$2";             shift 2 ;;
-    --data_root)             DATA_ROOT="$2";             shift 2 ;;
-    --action_tokenizer_path) ACTION_TOKENIZER_PATH="$2"; shift 2 ;;
-    --device)                DEVICE="$2";                shift 2 ;;
-    --ngpus|--node)          NGPUS="$2";                 shift 2 ;;
-    --batch_size)            BATCH_SIZE="$2";            shift 2 ;;
-    --grad_accum)            GRAD_ACCUM="$2";            shift 2 ;;
-    --max_steps|--max_iter)  MAX_STEPS="$2";             shift 2 ;;
-    --learning_rate)         LR="$2";                    shift 2 ;;
-    --weight_decay)          WEIGHT_DECAY="$2";          shift 2 ;;
-    --warmup_steps)          WARMUP_STEPS="$2";          shift 2 ;;
-    --logging_steps)         LOGGING_STEPS="$2";         shift 2 ;;
-    --save_model)            SAVE_MODEL="$2";            shift 2 ;;
-    --save_steps)            SAVE_STEPS="$2";            shift 2 ;;
-    --save_total_limit)      SAVE_TOTAL_LIMIT="$2";      shift 2 ;;
-    --output_dir)            OUTPUT_DIR="$2";            shift 2 ;;
-    --exp_name)              EXP_NAME="$2";              shift 2 ;;
-    --fp)                    FP="$2";                    shift 2 ;;
-    --attn_type)             ATTN_TYPE="$2";             shift 2 ;;
-    --zero_stage)            ZERO_STAGE="$2";            shift 2 ;;
-    --deepspeed_config)      DEEPSPEED_CONFIG="$2";      shift 2 ;;
-    --max_pixels)            MAX_PIXELS="$2";            shift 2 ;;
-    --min_pixels)            MIN_PIXELS="$2";            shift 2 ;;
-    --model_max_length)      MODEL_MAX_LENGTH="$2";      shift 2 ;;
-    --cur_frame_idx)         CUR_FRAME_IDX="$2";         shift 2 ;;
-    --future_nums)           FUTURE_NUMS="$2";           shift 2 ;;
-    --use_previous_actions)  USE_PREVIOUS_ACTIONS="$2";  shift 2 ;;
-    --tune_mm_llm)           TUNE_MM_LLM="$2";           shift 2 ;;
-    --tune_mm_mlp)           TUNE_MM_MLP="$2";           shift 2 ;;
-    --tune_mm_vision)        TUNE_MM_VISION="$2";        shift 2 ;;
-    --seed)                  SEED="$2";                  shift 2 ;;
-    --data_seed)             DATA_SEED="$2";             shift 2 ;;
-    --num_workers)           NUM_WORKERS="$2";           shift 2 ;;
-    --pin_memory)            PIN_MEMORY="$2";            shift 2 ;;
-    --report_to)             REPORT_TO="$2";             shift 2 ;;
-    --master_port)           MASTER_PORT="$2";           shift 2 ;;
+  _opt="$1"
+  shift
+  case "$_opt" in
+    --model_name_or_path)    need_value "$_opt" "$@"; MODEL_NAME_OR_PATH="$1";    shift ;;
+    --sd_model_path)         need_value "$_opt" "$@"; SD_MODEL_PATH="$1";         shift ;;
+    --data_path)             need_value "$_opt" "$@"; DATA_PATH="$1";             shift ;;
+    --data_root)             need_value "$_opt" "$@"; DATA_ROOT="$1";             shift ;;
+    --action_tokenizer_path) need_value "$_opt" "$@"; ACTION_TOKENIZER_PATH="$1"; shift ;;
+    --device)                need_value "$_opt" "$@"; DEVICE="$1";                shift ;;
+    --ngpus|--node)          need_value "$_opt" "$@"; NGPUS="$1";                 shift ;;
+    --batch_size)            need_value "$_opt" "$@"; BATCH_SIZE="$1";            shift ;;
+    --grad_accum)            need_value "$_opt" "$@"; GRAD_ACCUM="$1";            shift ;;
+    --max_steps|--max_iter)  need_value "$_opt" "$@"; MAX_STEPS="$1";             shift ;;
+    --learning_rate)         need_value "$_opt" "$@"; LR="$1";                    shift ;;
+    --weight_decay)          need_value "$_opt" "$@"; WEIGHT_DECAY="$1";          shift ;;
+    --warmup_steps)          need_value "$_opt" "$@"; WARMUP_STEPS="$1";          shift ;;
+    --logging_steps)         need_value "$_opt" "$@"; LOGGING_STEPS="$1";         shift ;;
+    --save_model)            need_value "$_opt" "$@"; SAVE_MODEL="$1";            shift ;;
+    --save_steps)            need_value "$_opt" "$@"; SAVE_STEPS="$1";            shift ;;
+    --save_total_limit)      need_value "$_opt" "$@"; SAVE_TOTAL_LIMIT="$1";      shift ;;
+    --output_dir)            need_value "$_opt" "$@"; OUTPUT_DIR="$1";            shift ;;
+    --exp_name)              need_value "$_opt" "$@"; EXP_NAME="$1";              shift ;;
+    --fp)                    need_value "$_opt" "$@"; FP="$1";                    shift ;;
+    --attn_type)             need_value "$_opt" "$@"; ATTN_TYPE="$1";             shift ;;
+    --zero_stage)            need_value "$_opt" "$@"; ZERO_STAGE="$1";            shift ;;
+    --deepspeed_config)      need_value "$_opt" "$@"; DEEPSPEED_CONFIG="$1";      shift ;;
+    --max_pixels)            need_value "$_opt" "$@"; MAX_PIXELS="$1";            shift ;;
+    --min_pixels)            need_value "$_opt" "$@"; MIN_PIXELS="$1";            shift ;;
+    --model_max_length)      need_value "$_opt" "$@"; MODEL_MAX_LENGTH="$1";      shift ;;
+    --cur_frame_idx)         need_value "$_opt" "$@"; CUR_FRAME_IDX="$1";         shift ;;
+    --future_nums)           need_value "$_opt" "$@"; FUTURE_NUMS="$1";           shift ;;
+    --use_previous_actions)  need_value "$_opt" "$@"; USE_PREVIOUS_ACTIONS="$1";  shift ;;
+    --tune_mm_llm)           need_value "$_opt" "$@"; TUNE_MM_LLM="$1";           shift ;;
+    --tune_mm_mlp)           need_value "$_opt" "$@"; TUNE_MM_MLP="$1";           shift ;;
+    --tune_mm_vision)        need_value "$_opt" "$@"; TUNE_MM_VISION="$1";        shift ;;
+    --seed)                  need_value "$_opt" "$@"; SEED="$1";                  shift ;;
+    --data_seed)             need_value "$_opt" "$@"; DATA_SEED="$1";             shift ;;
+    --num_workers)           need_value "$_opt" "$@"; NUM_WORKERS="$1";           shift ;;
+    --pin_memory)            need_value "$_opt" "$@"; PIN_MEMORY="$1";            shift ;;
+    --report_to)             need_value "$_opt" "$@"; REPORT_TO="$1";             shift ;;
+    --master_port)           need_value "$_opt" "$@"; MASTER_PORT="$1";           shift ;;
     -h|--help)               usage; exit 0 ;;
-    *) die "unknown option: $1 (see --help)" ;;
+    *) die "unknown option: $_opt (see --help)" ;;
   esac
 done
 
