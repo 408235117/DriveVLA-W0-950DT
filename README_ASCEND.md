@@ -167,10 +167,8 @@ export VLA_PATH_REPLACEMENTS="/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei/data
 
 | `LOSS_EVAL` | 路径 | 关键配置 |
 |---|---|---|
-| `0`（默认）| 融合算子路径 | bf16、`flash_attention_2`、zero2_noffload、bs32、融合算子全开、性能 env 全开 |
-| `1` | 精度对齐路径 | fp32、bs1 |
-
-> 两者均可做精度对齐（init loss 逐位一致），仅前向/反向实现方式不同。融合算子路径用 NPU 原生算子，纯 PyTorch 路径走 torch 原生实现。
+| `0`（默认）| 融合算子路径 | `flash_attention_2`、融合算子全开 |
+| `1` | 精度对齐路径 | `sdpa`、融合算子全关 |
 
 使用前需设置源码路径和权重/数据路径环境变量：
 
@@ -182,34 +180,29 @@ export ACTION_TOKENIZER_PATH=$WEIGHTS_DIR/fast
 export DATA_PATH=<实际训练 pkl 路径>
 ```
 
-- 单机 8 卡性能训练（默认配置即 950DT 实测性能配置：bs32 / zero2_noffload / GC_SKIP_LAST_LAYERS=4）：
+- 单机 8 卡性能训练：
 
 ```bash
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 bash tests/train_base_ar_withou_moe.sh
 ```
 
-- 单机 8 卡 loss 精度对齐（50 步，fp32）：
+- 单机 8 卡 loss 精度对齐：
 
 ```bash
 LOSS_EVAL=1 bash tests/train_base_ar_withou_moe.sh
 ```
 
-> `LOSS_EVAL=1` 切换到精度对齐路径（fp32 / bs1），用于与 GPU 侧同配置对比逐步 loss。
+> `LOSS_EVAL=1` 切换到精度对齐路径，用于与 GPU 侧同配置对比逐步 loss。
 
-- 双机 16 卡训练（每机 8 卡）：
+- 多机多卡训练：
 
 ```bash
-# node0（主节点）
-NNODES=2 RANK=0 MASTER_ADDR=<NODE0_IP> \
-  bash tests/train_base_ar_withou_moe.sh
-
-# node1（从节点）
-NNODES=2 RANK=1 MASTER_ADDR=<NODE0_IP> \
+NNODES=<节点数> RANK=<0|1..|N> MASTER_ADDR=<主节点IP> \
   bash tests/train_base_ar_withou_moe.sh
 ```
 
-> 多机需配置 HCCL 通信网卡：`export HCCL_IFNAME=<本机网卡名>`（用 `ip addr` 查，如 `enp39s0f3`/`eth0`/`bond0`），两节点网卡名可能不同，需分别设置。
+> 各节点分别执行（`RANK` 取 0..NNODES-1，主节点 RANK=0）。多机需配置 HCCL 通信网卡：`export HCCL_IFNAME=<本机网卡名>`（用 `ip addr` 查，如 `enp39s0f3`/`eth0`/`bond0`），两节点网卡名可能不同，需分别设置。
 
 **显存适配：** 若 NPU out of memory，可降低 `BATCH_SIZE`（如 4）或增大 `GC_SKIP_LAST_LAYERS`（如 8）：
 
@@ -232,7 +225,7 @@ BATCH_SIZE=4 GC_SKIP_LAST_LAYERS=8 MAX_STEPS=4 \
 
 | 芯片 | 节点数 | 卡数 | max steps | 主要参数配置 | Iteration time(s) | Tokens per second |
 |---|---|---|---|---|---|---|
-| 竞品（V100） | 1 | 8 | 20 | bs=1 | 15.14 | 739 |
+| 竞品 | 1 | 8 | 20 | bs=1 | 15.14 | 739 |
 | Ascend 910C | 1 | 8 | 4000 | bs=16, GC_SKIP=2 | 6.65 | 26,947 |
 | Ascend 910C | 2 | 16 | 4000 | bs=16, GC_SKIP=2 | 6.78 | 52,861 |
 | Ascend 950DT | 1 | 8 | 4000 | bs=32, GC_SKIP=4 | 6.82 | 48,094 |
@@ -243,8 +236,6 @@ BATCH_SIZE=4 GC_SKIP_LAST_LAYERS=8 MAX_STEPS=4 \
 
 > 注：950DT bs32 为显存摸高最佳实践——显存占用接近上限，故关闭 `overlap_comm` 与每步 `empty_cache`（`EMPTY_CACHE_STEPS=0`），以减少显存抖动引入的额外时延。
 
-> 竞品（V100）配置与 Ascend 不同：V100（32GB）不支持 bf16 / flash-attention-2，故降级为 fp16 / sdpa / zero3_offload / bs=1；其 Iteration time 为 20 步平均（含首步编译开销），非稳态值，仅作量级参考。
-
 #### loss 精度对齐
 
 公共配置：fp32、bs1、50步、`sdpa`、`seed=42`、`deterministic`（`LOSS_EVAL=1 bash tests/train_base_ar_withou_moe.sh`）。两侧超参完全一致，仅机型固有项不同。
@@ -253,7 +244,7 @@ BATCH_SIZE=4 GC_SKIP_LAST_LAYERS=8 MAX_STEPS=4 \
 
 | 芯片 | 节点数 | 卡数 | max steps | 主要参数配置 | Iteration time(s) | Initial loss | Final loss |
 |---|---|---|---|---|---|---|---|
-| 竞品（V100） | 1 | 8 | 50 | bs=1, fp32, sdpa, seed=42 | 16.0 | 9.0517 | 8.0743 |
+| 竞品 | 1 | 8 | 50 | bs=1, fp32, sdpa, seed=42 | 16.0 | 9.0517 | 8.0743 |
 | Ascend 950DT | 1 | 8 | 50 | bs=1, fp32, sdpa, seed=42 | 5.68 | 9.0649 | 7.9707 |
 
 ---
