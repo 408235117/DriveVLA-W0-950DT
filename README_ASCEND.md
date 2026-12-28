@@ -221,31 +221,27 @@ BATCH_SIZE=4 GC_SKIP_LAST_LAYERS=8 MAX_STEPS=4 \
 
 **表 3** DriveVLA-W0 Emu3 训练性能
 
-公共配置：bf16、`flash_attention_2`、`zero2_noffload`、融合算子全开、`MAX_STEPS=4000`（下表 Iteration time 为稳态单步耗时）。
-
 | 芯片 | 节点数 | 卡数 | max steps | 主要参数配置 | Iteration time(s) | Tokens per second |
 |---|---|---|---|---|---|---|
-| 竞品 | 1 | 8 | 20 | bs=1 | 15.14 | 739 |
-| Ascend 910C | 1 | 8 | 4000 | bs=16, GC_SKIP=2 | 6.65 | 26,947 |
-| Ascend 910C | 2 | 16 | 4000 | bs=16, GC_SKIP=2 | 6.78 | 52,861 |
-| Ascend 950DT | 1 | 8 | 4000 | bs=32, GC_SKIP=4 | 6.82 | 48,094 |
-| Ascend 950DT | 2 | 16 | 4000 | bs=32, GC_SKIP=4 | 6.81 | 96,496 |
-| Ascend 950DT | 4 | 32 | 4000 | bs=32, GC_SKIP=4 | 6.80 | 193,395 |
+| 竞品 | 1 | 8 | 50 | bs=1 | 15.14 | 739 |
+| Ascend 910C | 1 | 8 | 50 | bs=16, GC_SKIP=2 | 6.65 | 26,947 |
+| Ascend 910C | 2 | 16 | 50 | bs=16, GC_SKIP=2 | 6.78 | 52,861 |
+| Ascend 950DT | 1 | 8 | 50 | bs=32, GC_SKIP=4 | 6.82 | 48,094 |
+| Ascend 950DT | 2 | 16 | 50 | bs=32, GC_SKIP=4 | 6.81 | 96,496 |
+| Ascend 950DT | 4 | 32 | 50 | bs=32, GC_SKIP=4 | 6.80 | 193,395 |
 
-> Tokens per second = tokens_per_step / iteration_time，tokens_per_step = batch_size × seq_len × world_size（各设备 seq_len 相同，bs=1 对齐用 1400，性能训练 bs>1 用 1280）。
+> Tokens per second = tokens_per_step / iteration_time，tokens_per_step = batch_size × seq_len × world_size。表中 Iteration time 均为稳态单步耗时。
 
 > 注：950DT bs32 为显存摸高最佳实践——显存占用接近上限，故关闭 `overlap_comm` 与每步 `empty_cache`（`EMPTY_CACHE_STEPS=0`），以减少显存抖动引入的额外时延。
 
 #### loss 精度对齐
 
-公共配置：fp32、bs1、50步、`sdpa`、`seed=42`、`deterministic`（`LOSS_EVAL=1 bash tests/train_base_ar_withou_moe.sh`）。两侧超参完全一致，仅机型固有项不同。
-
 **表 4** 50 步 loss 对比
 
 | 芯片 | 节点数 | 卡数 | max steps | 主要参数配置 | Iteration time(s) | Initial loss | Final loss |
 |---|---|---|---|---|---|---|---|
-| 竞品 | 1 | 8 | 50 | bs=1, fp32, sdpa, seed=42 | 16.0 | 9.0517 | 8.0743 |
-| Ascend 950DT | 1 | 8 | 50 | bs=1, fp32, sdpa, seed=42 | 5.68 | 9.0649 | 7.9707 |
+| 竞品 | 1 | 8 | 50 | bs=1, fp32 | 16.0 | 9.0517 | 8.0743 |
+| Ascend 950DT | 1 | 8 | 50 | LOSS_EVAL=0, bs=1, fp32 | 5.68 | 9.0649 | 7.9707 |
 
 ---
 
