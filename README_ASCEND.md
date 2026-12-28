@@ -234,28 +234,33 @@ BATCH_SIZE=4 GC_SKIP_LAST_LAYERS=8 MAX_STEPS=4 RUN_INFERENCE=0 \
 
 **表 3** DriveVLA-W0 Emu3 训练性能
 
-| 服务器 | 芯片 | 卡数 | bs | GC_SKIP | Iteration time(s) | TPS(tokens/s) |
+公共配置：bf16、`flash_attention_2`、`zero2_noffload`、融合算子全开、`MAX_STEPS=4000`（下表 Iteration time 为稳态单步耗时）。
+
+| 芯片 | 节点数 | 卡数 | max steps | 主要参数配置 | Iteration time(s) | Tokens per second |
 |---|---|---|---|---|---|---|
-| A3 | Atlas 800T A3 | 8 | 16 | 2 | 6.65 | 26,947 |
-| A3 | Atlas 800T A3 | 16 | 16 | 2 | 6.78 | 52,861 |
-| A5 | Ascend 950DT | 8 | 32 | 4 | 6.82 | 48,094 |
-| A5 | Ascend 950DT | 16 | 32 | 4 | 6.81 | 96,496 |
-| A5 | Ascend 950DT | 32 | 32 | 4 | 6.80 | 193,395 |
+| 竞品（V100） | 1 | 8 | 20 | bs=1 | 15.14 | 739 |
+| Ascend 910C | 1 | 8 | 4000 | bs=16, GC_SKIP=2 | 6.65 | 26,947 |
+| Ascend 910C | 2 | 16 | 4000 | bs=16, GC_SKIP=2 | 6.78 | 52,861 |
+| Ascend 950DT | 1 | 8 | 4000 | bs=32, GC_SKIP=4 | 6.82 | 48,094 |
+| Ascend 950DT | 2 | 16 | 4000 | bs=32, GC_SKIP=4 | 6.81 | 96,496 |
+| Ascend 950DT | 4 | 32 | 4000 | bs=32, GC_SKIP=4 | 6.80 | 193,395 |
 
-> TPS = tokens_per_step / iteration_time, tokens_per_step = batch_size × seq_len × world_size
+> Tokens per second = tokens_per_step / iteration_time，tokens_per_step = batch_size × seq_len × world_size（各设备 seq_len 相同，bs=1 对齐用 1400，性能训练 bs>1 用 1280）。
 
-> 注：A5（950DT）bs32 为显存摸高最佳实践——显存占用接近上限，故关闭 `overlap_comm` 与每步 `empty_cache`（`EMPTY_CACHE_STEPS=0`），以减少显存抖动引入的额外时延。
+> 注：950DT bs32 为显存摸高最佳实践——显存占用接近上限，故关闭 `overlap_comm` 与每步 `empty_cache`（`EMPTY_CACHE_STEPS=0`），以减少显存抖动引入的额外时延。
+
+> 竞品（V100）配置与 Ascend 不同：V100（32GB）不支持 bf16 / flash-attention-2，故降级为 fp16 / sdpa / zero3_offload / bs=1；其 Iteration time 为 20 步平均（含首步编译开销），非稳态值，仅作量级参考。
 
 #### loss 精度对齐
 
-配置：fp32、bs1、50步、seed=42（`LOSS_EVAL=1 bash tests/train_base_ar_withou_moe.sh`）。两侧超参完全一致，仅机型固有项不同。
+公共配置：fp32、bs1、50步、`sdpa`、`seed=42`、`deterministic`（`LOSS_EVAL=1 bash tests/train_base_ar_withou_moe.sh`）。两侧超参完全一致，仅机型固有项不同。
 
 **表 4** 50 步 loss 对比
 
-| 产品 | 服务器 | TPS(samples/s) | 单步耗时 | init loss | final loss |
-|---|---|---|---|---|---|
-| Ascend 950DT | A5 | 0.168 | 5.68 s | 9.0649 | 7.9707 |
-| 竞品 | — | 0.5 | 16.0 s | 9.0517 | 8.0743 |
+| 芯片 | 节点数 | 卡数 | max steps | 主要参数配置 | Iteration time(s) | Initial loss | Final loss |
+|---|---|---|---|---|---|---|---|
+| 竞品（V100） | 1 | 8 | 50 | bs=1, fp32, sdpa, seed=42 | 16.0 | 9.0517 | 8.0743 |
+| Ascend 950DT | 1 | 8 | 50 | bs=1, fp32, sdpa, seed=42 | 5.68 | 9.0649 | 7.9707 |
 
 ---
 
