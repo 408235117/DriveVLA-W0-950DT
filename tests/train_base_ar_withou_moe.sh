@@ -3,8 +3,10 @@
 # DriveVLA-W0 Emu3 NPU 训练启动脚本
 #
 # 主要环境变量:
-#   LOSS_EVAL        0=融合算子路径 (默认), 1=精度对齐路径
-#   RUN_INFERENCE    训练后是否跑 inference (1/0, 默认 1)
+#   LOSS_EVAL        0=融合算子路径 (默认), 1=精度对齐路径 (fp32/sdpa)
+#   MAX_STEPS        训练步数 (融合算子路径默认 4000, 精度对齐路径默认 50)
+#   NGPUS            单节点卡数 (默认 8)
+#   NNODES           多机节点数 (默认 1, >1 需配合 RANK/MASTER_ADDR/MASTER_PORT)
 #
 # 用法:
 #   LR=8e-5 MAX_STEPS=4000 bash tests/train_base_ar_withou_moe.sh
@@ -44,6 +46,9 @@ MASTER_PORT=${MASTER_PORT:-23457}
 # ==================== 精度对齐模式开关 ====================
 LOSS_EVAL=${LOSS_EVAL:-0}
 
+# ==================== 训练后推理 ====================
+RUN_INFERENCE=${RUN_INFERENCE:-0}
+
 # ==================== 设备 / Attention ====================
 DEVICE=${DEVICE:-npu}
 if [ "${LOSS_EVAL}" = "1" ]; then
@@ -52,7 +57,7 @@ else
   ATTN_TYPE=${ATTN_TYPE:-flash_attention_2}
 fi
 
-# ==================== 路径 (按实际环境覆盖) ====================
+# ==================== 路径 ====================
 MODEL_NAME_OR_PATH=${MODEL_NAME_OR_PATH:-/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu/logs/train_nuplan_6va_v0.2_multi_node}
 MODEL_CONFIG_PATH=${MODEL_CONFIG_PATH:-/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu/configs/moe_fast_video.json}
 ACTION_TOKENIZER_PATH=${ACTION_TOKENIZER_PATH:-/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu/pretrained_models/fast}
@@ -63,7 +68,7 @@ EXP_NAME=${EXP_NAME:-train_navsim_vava_with_vision_loss}
 # ==================== DeepSpeed 配置 ====================
 DEEPSPEED_CONFIG=${DEEPSPEED_CONFIG:-scripts/sft/zero2_noffload.json}
 
-# ==================== 训练超参 (可覆盖) ====================
+# ==================== 训练超参 ====================
 LR=${LR:-8e-5}
 if [ "${LOSS_EVAL}" = "1" ]; then
   BATCH_SIZE=${BATCH_SIZE:-1}
@@ -80,27 +85,23 @@ else
 fi
 GRAD_ACCUM=${GRAD_ACCUM:-1}
 
-# ==================== 精度 / 日志 / 存盘 (可覆盖) ====================
+# ==================== 精度 / 日志 / 存盘 ====================
+FP16=${FP16:-False}
 if [ "${LOSS_EVAL}" = "1" ]; then
   BF16=${BF16:-False}
-  FP16=${FP16:-False}
-  ATTN_TYPE=${ATTN_TYPE:-sdpa}
   DETERMINISTIC=${DETERMINISTIC:-True}
   LOG_DATA_HASH=${LOG_DATA_HASH:-True}
   LOGGING_STEPS=${LOGGING_STEPS:-1}
   SAVE_STRATEGY=${SAVE_STRATEGY:-no}
   REPORT_TO=${REPORT_TO:-none}
-  RUN_INFERENCE=${RUN_INFERENCE:-0}
   EXP_NAME=${EXP_NAME:-train_emu3_align_fp32}
 else
   BF16=${BF16:-True}
-  FP16=${FP16:-False}
   DETERMINISTIC=${DETERMINISTIC:-False}
   LOG_DATA_HASH=${LOG_DATA_HASH:-False}
   LOGGING_STEPS=${LOGGING_STEPS:-10}
   SAVE_STRATEGY=${SAVE_STRATEGY:-steps}
   REPORT_TO=${REPORT_TO:-tensorboard}
-  RUN_INFERENCE=${RUN_INFERENCE:-1}
 fi
 SAVE_STEPS=${SAVE_STEPS:-20000}
 DATALOADER_NUM_WORKERS=${DATALOADER_NUM_WORKERS:-12}
@@ -137,26 +138,23 @@ else
 fi
 
 # ==================== NPU 性能 env ====================
+export HCCL_DETERMINISTIC=${HCCL_DETERMINISTIC:-TRUE}
+export INF_NAN_MODE_ENABLE=${INF_NAN_MODE_ENABLE:-1}
+export FLAGS_npu_storage_format=${FLAGS_npu_storage_format:-0}
+
 if [ "${LOSS_EVAL}" = "1" ]; then
   export PYTHONHASHSEED=42
-  export HCCL_DETERMINISTIC=TRUE
   export NCCL_DETERMINISTIC=TRUE
   export TORCH_DETERMINISTIC=1
   export CUBLAS_WORKSPACE_CONFIG=:4096:8
-  export INF_NAN_MODE_ENABLE=1
   export CLOSE_MATMUL_K_SHIFT=1
   export ATB_MATMUL_SHUFFLE_K_ENABLE=0
   export ACL_OP_DETERMINISTIC=1
   export TASK_QUEUE_ENABLE=0
-  export FLAGS_npu_storage_format=0
   export ASCEND_LAUNCH_BLOCKING=0
 else
-  export CUDA_DEVICE_MAX_CONNECTIONS=${CUDA_DEVICE_MAX_CONNECTIONS:-1}
-  export INF_NAN_MODE_ENABLE=${INF_NAN_MODE_ENABLE:-1}
   export ATB_MATMUL_SHUFFLE_K_ENABLE=${ATB_MATMUL_SHUFFLE_K_ENABLE:-1}
   export TASK_QUEUE_ENABLE=${TASK_QUEUE_ENABLE:-2}
-  export FLAGS_npu_storage_format=${FLAGS_npu_storage_format:-0}
-  export HCCL_DETERMINISTIC=${HCCL_DETERMINISTIC:-TRUE}
 fi
 
 # ==================== 多机 HCCL 通信配置 ====================
@@ -200,7 +198,7 @@ echo "  logging / save:          每 $LOGGING_STEPS 步 / $SAVE_STRATEGY ($SAVE_
 echo "  empty_cache_steps:       $EMPTY_CACHE_STEPS"
 echo "  alloc_conf:              ${PYTORCH_NPU_ALLOC_CONF:-<关闭>}"
 echo "  RUN_INFERENCE:           $RUN_INFERENCE"
-echo "  LOSS_EVAL:               $LOSS_EVAL (0=融合算子路径, 1=纯PyTorch路径)"
+echo "  LOSS_EVAL:               $LOSS_EVAL (0=融合算子路径, 1=精度对齐路径 fp32/sdpa)"
 echo "  HCCL_IFNAME:             $HCCL_IFNAME"
 echo "==================================================================="
 
