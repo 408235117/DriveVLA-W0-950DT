@@ -89,13 +89,6 @@ pip install -r requirements_ascend.txt -i https://pypi.tuna.tsinghua.edu.cn/simp
 > pip install triton-ascend==3.6.0 --no-deps -i https://mirrors.huaweicloud.com/ascend/repos/pypi
 > ```
 
-> ⚠️ 若需要精度对齐功能（`--deterministic`），需安装 mindstudio-probe（包名是 `mindstudio-probe`，不是 `msprobe`）：
-> ```bash
-> pip install mindstudio-probe -i https://pypi.tuna.tsinghua.edu.cn/simple
-> # mindstudio-probe 会升级 numpy 和 pandas，需降回
-> pip install numpy==1.26.4 pandas==2.2.3 -i https://pypi.tuna.tsinghua.edu.cn/simple
-> ```
-
 ---
 
 ### 准备数据集
@@ -189,39 +182,16 @@ export ACTION_TOKENIZER_PATH=$WEIGHTS_DIR/fast
 export DATA_PATH=<实际训练 pkl 路径>
 ```
 
-- 单机 8 卡 Smoke 测试（快速验证，4 步，跳过 inference）：
+- 单机 8 卡性能训练（默认配置即 950DT 实测性能配置：bs32 / zero2_noffload / GC_SKIP_LAST_LAYERS=4）：
 
 ```bash
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 export DEVICE=npu
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 
-RUN_INFERENCE=0 MAX_STEPS=4 \
-  bash tests/train_base_ar_withou_moe.sh
-```
-
-- 单机 8 卡性能训练（默认配置即 950DT 实测性能配置：bs32 / zero2_noffload / GC_SKIP_LAST_LAYERS=4）：
-
-```bash
 LR=8e-5 MAX_STEPS=4000 \
   bash tests/train_base_ar_withou_moe.sh
 ```
-
-> ⚠️ 910C（HBM 64GB）不能直接用默认 `BATCH_SIZE=32`，须降 batch（建议从 6 起步按 OOM 摸上限），显存仍不足再切 `zero3_offload`：
-> ```bash
-> BATCH_SIZE=6 DEEPSPEED_CONFIG=scripts/sft/zero3_offload.json MAX_STEPS=10 RUN_INFERENCE=0 \
->   bash tests/train_base_ar_withou_moe.sh
-> ```
-> ⚠️ `zero3_offload` 的 `cpu_adam` JIT 编译可能与 torch 头文件冲突（`-std=c++17` 覆盖 `-std=c++20`），`train_moe.py` 启动时已自动去掉该编译选项。若从其他入口使用 zero3_offload，需手动打补丁，详见 [FAQ](#faq)。
-
-- 单机 8 卡测稳态单步耗时（性能验证，20 步取进度条稳态 s/it）：
-
-```bash
-MAX_STEPS=20 LOGGING_STEPS=1 RUN_INFERENCE=0 \
-  bash tests/train_base_ar_withou_moe.sh
-```
-
-> 单步耗时以训练进度条的稳态 `s/it` 为准，不要用 `train_steps_per_second`（含 DeepSpeed init 与 dataloader 预热的总均值）。
 
 - 单机 8 卡 loss 精度对齐（50 步，fp32）：
 
@@ -287,19 +257,12 @@ BATCH_SIZE=4 GC_SKIP_LAST_LAYERS=8 MAX_STEPS=4 RUN_INFERENCE=0 \
 | Ascend 950DT | A5 | 0.168 | 5.68 s | 9.0649 | 7.9707 |
 | 竞品 | — | 0.5 | 16.0 s | 9.0517 | 8.0743 |
 
-> 竞品为 8 卡 GPU，同配置（fp32 / bs1 / 50 步 / seed=42）。
-
 ---
 
 ### FAQ
 
-- **`Error building extension 'cpu_adam'`**：DeepSpeed（zero3_offload）的 cpu_adam JIT 编译失败（`-std=c++17` 覆盖 `-std=c++20`，导致 torch 头文件编译报错）。`utils/train_moe.py` 启动时已自动去掉该编译选项，正常情况下不会再遇到；若从其他入口（非 `train_moe.py`）使用 zero3_offload，仍需手动打补丁，或改用 zero2/zero2_noffload 配置：
-
-```bash
-F=/usr/local/python3.12.15/lib/python3.12/site-packages/deepspeed/ops/op_builder/npu/builder.py
-cp -n "$F" "$F.bak"
-sed -i "s/'-O3', '-std=c++17', '-g'/'-O3', '-g'/" "$F"
-```
+- **`Error building extension 'cpu_adam'`**：切 `zero3_offload` 触发。从 `train_moe.py` 入口启动已自动规避；从其他入口启动需手动打补丁——
+  `sed -i "s/'-O3', '-std=c++17', '-g'/'-O3', '-g'/" $(python -c "import deepspeed,os;print(os.path.join(os.path.dirname(deepspeed.__file__),'ops/op_builder/npu/builder.py'))")`
 
 - **路径预检报错 `路径不存在`**：脚本启动时会校验 `DRIVEVLA_CODE_DIR`/`MODEL_NAME_OR_PATH`/`MODEL_CONFIG_PATH`/`ACTION_TOKENIZER_PATH`/`DATA_PATH` 5 个路径，不存在即退出。请通过环境变量覆盖为实际路径。
 
