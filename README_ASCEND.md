@@ -238,14 +238,12 @@ BATCH_SIZE=4 GC_SKIP_LAST_LAYERS=8 MAX_STEPS=4 \
 
 #### loss 精度对齐
 
-公共配置：fp32、bs1、50步、`sdpa`、`seed=42`、`deterministic`（`LOSS_EVAL=1 bash tests/train_base_ar_withou_moe.sh`）。两侧超参完全一致，仅机型固有项不同。
-
 **表 4** 50 步 loss 对比
 
 | 芯片 | 节点数 | 卡数 | max steps | 主要参数配置 | Iteration time(s) | Initial loss | Final loss |
 |---|---|---|---|---|---|---|---|
-| 竞品 | 1 | 8 | 50 | bs=1, fp32, sdpa, seed=42 | 16.0 | 9.0517 | 8.0743 |
-| Ascend 950DT | 1 | 8 | 50 | bs=1, fp32, sdpa, seed=42 | 5.68 | 9.0649 | 7.9707 |
+| 竞品 | 1 | 8 | 50 | bs=1, fp32 | 16.0 | 9.0517 | 8.0743 |
+| Ascend 950DT | 1 | 8 | 50 | LOSS_EVAL=0, bs=1, fp32 | 5.68 | 9.0649 | 7.9707 |
 
 ---
 
