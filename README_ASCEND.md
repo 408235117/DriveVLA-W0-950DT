@@ -186,11 +186,7 @@ export DATA_PATH=<实际训练 pkl 路径>
 
 ```bash
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
-export DEVICE=npu
-export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-
-LR=8e-5 MAX_STEPS=4000 \
-  bash tests/train_base_ar_withou_moe.sh
+bash tests/train_base_ar_withou_moe.sh
 ```
 
 - 单机 8 卡 loss 精度对齐（50 步，fp32）：
@@ -205,13 +201,11 @@ LOSS_EVAL=1 bash tests/train_base_ar_withou_moe.sh
 
 ```bash
 # node0（主节点）
-NNODES=2 RANK=0 MASTER_ADDR=<NODE0_IP> MASTER_PORT=23457 \
-NGPUS=8 LR=8e-5 MAX_STEPS=4000 \
+NNODES=2 RANK=0 MASTER_ADDR=<NODE0_IP> \
   bash tests/train_base_ar_withou_moe.sh
 
 # node1（从节点）
-NNODES=2 RANK=1 MASTER_ADDR=<NODE0_IP> MASTER_PORT=23457 \
-NGPUS=8 LR=8e-5 MAX_STEPS=4000 \
+NNODES=2 RANK=1 MASTER_ADDR=<NODE0_IP> \
   bash tests/train_base_ar_withou_moe.sh
 ```
 
@@ -220,7 +214,7 @@ NGPUS=8 LR=8e-5 MAX_STEPS=4000 \
 **显存适配：** 若 NPU out of memory，可降低 `BATCH_SIZE`（如 4）或增大 `GC_SKIP_LAST_LAYERS`（如 8）：
 
 ```bash
-BATCH_SIZE=4 GC_SKIP_LAST_LAYERS=8 MAX_STEPS=4 RUN_INFERENCE=0 \
+BATCH_SIZE=4 GC_SKIP_LAST_LAYERS=8 MAX_STEPS=4 \
   bash tests/train_base_ar_withou_moe.sh
 ```
 
