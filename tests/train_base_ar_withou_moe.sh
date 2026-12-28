@@ -2,30 +2,12 @@
 #
 # DriveVLA-W0 Emu3 NPU 训练启动脚本
 #
-# 默认值即 950DT 8 卡性能配置 (bf16 / flash_attention_2 / zero2_noffload / bs32 /
-# 融合算子全开)。LOSS_EVAL=1 切换到精度对齐配置 (fp32 / sdpa / 融合全关 / 确定性)。
-#
 # 主要环境变量:
-#   NGPUS / NNODES / RANK / MASTER_ADDR / MASTER_PORT   分布式参数
-#   DEVICE / ATTN_TYPE                                    设备 / attention (默认 npu / flash_attention_2)
-#   MODEL_NAME_OR_PATH / MODEL_CONFIG_PATH                模型权重 / 配置
-#   ACTION_TOKENIZER_PATH                                 FAST action tokenizer
-#   DATA_PATH                                             训练数据 pkl
-#   DEEPSPEED_CONFIG                                      DeepSpeed 配置 (默认 zero2_noffload.json)
-#   LR / BATCH_SIZE / MAX_STEPS / GC_SKIP_LAST_LAYERS     训练超参
-#   WARMUP_STEPS / GRAD_ACCUM / MAX_POSITION_EMBEDDINGS   其余训练参数
-#   BF16 / FP16 / DETERMINISTIC / LOG_DATA_HASH           精度与可复现性
-#   LOGGING_STEPS / SAVE_STRATEGY / SAVE_STEPS / REPORT_TO 日志与存盘
-#   RUN_INFERENCE                                          训练后是否跑 inference (1/0, 默认 1)
-#   LOSS_EVAL                                              0=融合算子路径 (默认), 1=纯 PyTorch 路径
-#   HCCL_IFNAME / HCCL_SOCKET_IFNAME                      多机 HCCL 网卡 (单机无害)
+#   LOSS_EVAL        0=融合算子路径 (默认), 1=精度对齐路径
+#   RUN_INFERENCE    训练后是否跑 inference (1/0, 默认 1)
 #
 # 用法:
-#   MAX_STEPS=4 RUN_INFERENCE=0 bash tests/train_base_ar_withou_moe.sh        # smoke
-#   LR=8e-5 MAX_STEPS=4000 bash tests/train_base_ar_withou_moe.sh             # 正式训练
-#   MAX_STEPS=20 LOGGING_STEPS=1 RUN_INFERENCE=0 bash tests/train_base_ar_withou_moe.sh  # 测稳态 s/it
-#   DEEPSPEED_CONFIG=scripts/sft/zero3_offload.json MAX_STEPS=4 bash tests/train_base_ar_withou_moe.sh  # 切 zero3
-#   LOSS_EVAL=1 bash tests/train_base_ar_withou_moe.sh                        # loss 精度对齐
+#   LR=8e-5 MAX_STEPS=4000 bash tests/train_base_ar_withou_moe.sh
 
 set -euo pipefail
 
@@ -60,8 +42,6 @@ MASTER_ADDR=${MASTER_ADDR:-127.0.0.1}
 MASTER_PORT=${MASTER_PORT:-23457}
 
 # ==================== 精度对齐模式开关 ====================
-# LOSS_EVAL=0 (默认): 融合算子路径 — bf16 / flash_attention_2 / NPU 融合算子全开
-# LOSS_EVAL=1        : 纯 PyTorch 路径 — fp32 / sdpa / 融合算子全关 / 确定性 env 全开
 LOSS_EVAL=${LOSS_EVAL:-0}
 
 # ==================== 设备 / Attention ====================
@@ -77,15 +57,14 @@ MODEL_NAME_OR_PATH=${MODEL_NAME_OR_PATH:-/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu/
 MODEL_CONFIG_PATH=${MODEL_CONFIG_PATH:-/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu/configs/moe_fast_video.json}
 ACTION_TOKENIZER_PATH=${ACTION_TOKENIZER_PATH:-/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu/pretrained_models/fast}
 DATA_PATH=${DATA_PATH:-/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu/data/navsim/processed_data/meta/navsim_emu_vla_256_144_trainval_pre_1s.pkl}
+EVAL_DATA_PATH=${EVAL_DATA_PATH:-/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu/data/navsim/processed_data/meta/navsim_emu_vla_256_144_test_pre_1s.pkl}
 EXP_NAME=${EXP_NAME:-train_navsim_vava_with_vision_loss}
 
 # ==================== DeepSpeed 配置 ====================
-# 默认 zero2_noffload; 显存不足改 zero3_offload.json (offload 到 CPU, cpu_adam 补丁已内置)
 DEEPSPEED_CONFIG=${DEEPSPEED_CONFIG:-scripts/sft/zero2_noffload.json}
 
 # ==================== 训练超参 (可覆盖) ====================
 LR=${LR:-8e-5}
-# 精度对齐 (LOSS_EVAL=1) 默认 bs1/50步/warmup10/gc0/1400; 性能路径默认 bs32/4000步/warmup1/gc4/1280
 if [ "${LOSS_EVAL}" = "1" ]; then
   BATCH_SIZE=${BATCH_SIZE:-1}
   MAX_STEPS=${MAX_STEPS:-50}
@@ -140,7 +119,7 @@ export CPU_AFFINITY_CONF=1
 export DRIVEVLA_SKIP_INDICES_GATHER=${DRIVEVLA_SKIP_INDICES_GATHER:-1}
 export DRIVEVLA_HCCL_PREHEAT=${DRIVEVLA_HCCL_PREHEAT:-1}
 
-# 融合算子 (modeling_emu3.py / npu_fused_ops.py 读取, 代码默认全开)
+# 融合算子 (modeling_emu3.py / npu_fused_ops.py 读取)
 if [ "${LOSS_EVAL}" = "1" ]; then
   export EMU3_NPU_RMSNORM=0
   export EMU3_NPU_SWIGLU=0
@@ -157,7 +136,7 @@ else
   export EMU3_FUSED_GATEUP=${EMU3_FUSED_GATEUP:-1}
 fi
 
-# ==================== NPU 性能 env (性能路径开启; 精度对齐路径关闭并改确定性) ====================
+# ==================== NPU 性能 env ====================
 if [ "${LOSS_EVAL}" = "1" ]; then
   export PYTHONHASHSEED=42
   export HCCL_DETERMINISTIC=TRUE
@@ -180,7 +159,7 @@ else
   export HCCL_DETERMINISTIC=${HCCL_DETERMINISTIC:-TRUE}
 fi
 
-# ==================== 多机 HCCL 通信配置 (单机无害, 多机需按集群实际网卡配置) ====================
+# ==================== 多机 HCCL 通信配置 ====================
 export HCCL_IFNAME=${HCCL_IFNAME:-enp39s0f3}
 export HCCL_SOCKET_IFNAME=${HCCL_SOCKET_IFNAME:-${HCCL_IFNAME}}
 export HCCL_CONNECT_TIMEOUT=${HCCL_CONNECT_TIMEOUT:-7200}
@@ -208,6 +187,7 @@ echo "  model_name_or_path:      $MODEL_NAME_OR_PATH"
 echo "  model_config_path:       $MODEL_CONFIG_PATH"
 echo "  action_tokenizer_path:   $ACTION_TOKENIZER_PATH"
 echo "  data_path:               $DATA_PATH"
+echo "  eval_data_path:          $EVAL_DATA_PATH"
 echo "  deepspeed_config:        $DEEPSPEED_CONFIG"
 echo "  LR / BATCH_SIZE:         $LR / $BATCH_SIZE"
 echo "  MAX_STEPS:               $MAX_STEPS"
@@ -283,13 +263,12 @@ torchrun \
     --data_type navsim_vava
 
 # ==================== Inference (可选) ====================
-# smoke 测试不会保存 checkpoint, 此时推理无意义, 用 RUN_INFERENCE=0 跳过
 if [ "${RUN_INFERENCE}" = "1" ]; then
   echo "==================== Inference ===================="
   torchrun --nproc_per_node=${NGPUS} inference/vla/inference_action_navsim_with_previous_action_last_VAVA.py \
       --emu_hub "logs/${EXP_NAME}" \
       --output_dir "logs/${EXP_NAME}/json_output_VAVA" \
-      --train_meta_pkl "${DATA_PATH}" \
+      --train_meta_pkl "${EVAL_DATA_PATH}" \
       --input_num_frame "1"
 else
   echo "[INFO] RUN_INFERENCE=0, 跳过 inference。"
