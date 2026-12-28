@@ -221,18 +221,16 @@ BATCH_SIZE=4 GC_SKIP_LAST_LAYERS=8 MAX_STEPS=4 \
 
 **表 3** DriveVLA-W0 Emu3 训练性能
 
-公共配置：bf16、`flash_attention_2`、`zero2_noffload`、融合算子全开、`MAX_STEPS=4000`（下表 Iteration time 为稳态单步耗时）。
-
 | 芯片 | 节点数 | 卡数 | max steps | 主要参数配置 | Iteration time(s) | Tokens per second |
 |---|---|---|---|---|---|---|
-| 竞品 | 1 | 8 | 20 | bs=1 | 15.14 | 739 |
-| Ascend 910C | 1 | 8 | 4000 | bs=16, GC_SKIP=2 | 6.65 | 26,947 |
-| Ascend 910C | 2 | 16 | 4000 | bs=16, GC_SKIP=2 | 6.78 | 52,861 |
-| Ascend 950DT | 1 | 8 | 4000 | bs=32, GC_SKIP=4 | 6.82 | 48,094 |
-| Ascend 950DT | 2 | 16 | 4000 | bs=32, GC_SKIP=4 | 6.81 | 96,496 |
-| Ascend 950DT | 4 | 32 | 4000 | bs=32, GC_SKIP=4 | 6.80 | 193,395 |
+| 竞品 | 1 | 8 | 50 | bs=1 | 15.14 | 739 |
+| Ascend 910C | 1 | 8 | 50 | bs=16, GC_SKIP=2 | 6.65 | 26,947 |
+| Ascend 910C | 2 | 16 | 50 | bs=16, GC_SKIP=2 | 6.78 | 52,861 |
+| Ascend 950DT | 1 | 8 | 50 | bs=32, GC_SKIP=4 | 6.82 | 48,094 |
+| Ascend 950DT | 2 | 16 | 50 | bs=32, GC_SKIP=4 | 6.81 | 96,496 |
+| Ascend 950DT | 4 | 32 | 50 | bs=32, GC_SKIP=4 | 6.80 | 193,395 |
 
-> Tokens per second = tokens_per_step / iteration_time，tokens_per_step = batch_size × seq_len × world_size（各设备 seq_len 相同，bs=1 对齐用 1400，性能训练 bs>1 用 1280）。
+> Tokens per second = tokens_per_step / iteration_time，tokens_per_step = batch_size × seq_len × world_size（各设备 seq_len 相同，bs=1 对齐用 1400，性能训练 bs>1 用 1280）。表中 Iteration time 除竞品为 20 步平均（含首步编译开销）外，均为稳态单步耗时。
 
 > 注：950DT bs32 为显存摸高最佳实践——显存占用接近上限，故关闭 `overlap_comm` 与每步 `empty_cache`（`EMPTY_CACHE_STEPS=0`），以减少显存抖动引入的额外时延。
 
