@@ -21,23 +21,36 @@
 #   HCCL_IFNAME / HCCL_SOCKET_IFNAME                      多机 HCCL 网卡 (单机无害)
 #
 # 用法:
-#   MAX_STEPS=4 RUN_INFERENCE=0 bash test/train_base_ar_withou_moe.sh        # smoke
-#   LR=8e-5 MAX_STEPS=4000 bash test/train_base_ar_withou_moe.sh             # 正式训练
-#   MAX_STEPS=20 LOGGING_STEPS=1 RUN_INFERENCE=0 bash test/train_base_ar_withou_moe.sh  # 测稳态 s/it
-#   DEEPSPEED_CONFIG=scripts/sft/zero3_offload.json MAX_STEPS=4 bash test/train_base_ar_withou_moe.sh  # 切 zero3
-#   LOSS_EVAL=1 bash test/train_base_ar_withou_moe.sh                        # loss 精度对齐
+#   MAX_STEPS=4 RUN_INFERENCE=0 bash tests/train_base_ar_withou_moe.sh        # smoke
+#   LR=8e-5 MAX_STEPS=4000 bash tests/train_base_ar_withou_moe.sh             # 正式训练
+#   MAX_STEPS=20 LOGGING_STEPS=1 RUN_INFERENCE=0 bash tests/train_base_ar_withou_moe.sh  # 测稳态 s/it
+#   DEEPSPEED_CONFIG=scripts/sft/zero3_offload.json MAX_STEPS=4 bash tests/train_base_ar_withou_moe.sh  # 切 zero3
+#   LOSS_EVAL=1 bash tests/train_base_ar_withou_moe.sh                        # loss 精度对齐
 
 set -euo pipefail
 
 # ==================== 仓库根目录 ====================
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+resolve_repo_root() {
+  if [ -n "${DRIVEVLA_ROOT:-}" ] && [ -f "$DRIVEVLA_ROOT/utils/train_moe.py" ]; then
+    (cd "$DRIVEVLA_ROOT" && pwd)
+    return 0
+  fi
+  if [ -f "$SCRIPT_DIR/utils/train_moe.py" ]; then
+    printf '%s\n' "$SCRIPT_DIR"
+    return 0
+  fi
+  if [ -f "$SCRIPT_DIR/../utils/train_moe.py" ]; then
+    (cd "$SCRIPT_DIR/.." && pwd)
+    return 0
+  fi
+  return 1
+}
+ROOT=$(resolve_repo_root) || {
+  echo "[ERROR] 无法定位 DriveVLA-W0 根目录（请设置 DRIVEVLA_ROOT，或将脚本放在仓库根目录/tests 目录下）" >&2
+  exit 1
+}
 cd "$ROOT"
-
-if [ ! -f "utils/train_moe.py" ]; then
-    echo "[ERROR] utils/train_moe.py 不存在，请确认脚本位于 DriveVLA-W0 源码目录的 test/ 子目录下" >&2
-    echo "  当前 ROOT=$ROOT" >&2
-    exit 1
-fi
 
 # ==================== 分布式 / 多机参数 ====================
 NGPUS=${NGPUS:-8}
