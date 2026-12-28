@@ -430,4 +430,4 @@ export ROSS_STEP_TIMING=1
 
 配置：Qwen3-VL-2B，FP32（`--fp16 False --bf16 False --tf32 False`），`--deterministic True`，`seed=42`/`data_seed=42`，8 卡，MBS 1 / GA 1（global batch 8），`max_steps=1000`，warmup 10，lr `8e-5`。两个平台使用同一份 NAVSIM trainval pickle（103,288 条样本）。
 
-> 竞品为 8 卡 GPU，同配置（FP32 / bs1 / 1000 步 / seed=42）。`Final loss` 为 step 1000 的 logged loss（相对误差 +1.522%）；1000 步逐 step logged loss 平均有符号相对误差 **+0.146%**，训练轨迹一致。
+> 竞品为 8 卡 GPU，同配置（FP32 / bs1 / 1000 步 / seed=42）。1000 步逐 step logged loss 平均有符号相对误差 **+0.146%**，训练轨迹一致。
