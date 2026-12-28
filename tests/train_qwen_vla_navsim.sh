@@ -27,6 +27,12 @@ set -euo pipefail
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 die() { echo "ERROR: $*" >&2; exit 1; }
 
+# ==================== 路径与环境变量配置（按实际环境修改） ====================
+WEIGHTS_DIR="${WEIGHTS_DIR:-/path/to/weights}"
+DATA_DIR="${DATA_DIR:-/path/to/navsim}"
+DRIVEVLA_ROOT="${DRIVEVLA_ROOT:-}"
+export ROSS_FUSED_GATEUP="${ROSS_FUSED_GATEUP:-0}"
+
 resolve_repo_root() {
   if [ -n "${DRIVEVLA_ROOT:-}" ] && [ -f "$DRIVEVLA_ROOT/utils/train_qwen_vla.py" ]; then
     (cd "$DRIVEVLA_ROOT" && pwd)
@@ -45,13 +51,6 @@ resolve_repo_root() {
 
 ROOT=$(resolve_repo_root) || die "cannot locate DriveVLA-W0 checkout (set DRIVEVLA_ROOT or place launcher in the repo root or tests/)"
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
-
-PATHS_ENV_FILE="${DRIVEVLA_PATHS_ENV:-$SCRIPT_DIR/local_paths.env}"
-if [ -f "$PATHS_ENV_FILE" ]; then
-  # shellcheck disable=SC1090
-  source "$PATHS_ENV_FILE"
-  echo ">>> sourced local paths: $PATHS_ENV_FILE"
-fi
 
 usage() {
   cat <<EOF

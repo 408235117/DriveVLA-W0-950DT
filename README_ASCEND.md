@@ -335,13 +335,7 @@ python tools/pickle_gen/pickle_generation_navsim_mini.py \
 
 ### 5. 启动 NAVSIM SFT
 
-路径与运行环境配置统一由启动脚本管理：将示例配置复制为 `tests/local_paths.env` 后按需填写 `WEIGHTS_DIR` / `DATA_DIR`（启动脚本会自动 source；也可直接用命令行参数覆盖路径）。`env_npu.sh` 由启动脚本自动 source，无需要手动 export 环境变量。
-
-```shell
-cd <DriveVLA-W0 代码目录>
-cp tests/local_paths.env.example tests/local_paths.env
-# 编辑 tests/local_paths.env 中的 WEIGHTS_DIR / DATA_DIR
-```
+路径与运行环境配置统一写在启动脚本顶部（`WEIGHTS_DIR` / `DATA_DIR` / `DRIVEVLA_ROOT` / `ROSS_FUSED_GATEUP`），按实际环境修改即可；也可用命令行参数覆盖路径。`env_npu.sh` 由启动脚本自动 source，无需手动 export 环境变量。
 
 权重准备见「[准备预训练权重](#准备预训练权重)」。
 
