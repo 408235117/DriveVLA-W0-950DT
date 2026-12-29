@@ -4,7 +4,6 @@
 #
 # 主要环境变量:
 #   LOSS_EVAL        0=NPU融合算子(默认), 1=纯PyTorch(sdpa), 2=最佳实践配置
-#   MAX_STEPS        训练步数 (默认: 0/1→50, 2→4000)
 #   NGPUS            单节点卡数 (默认 8)
 #   NNODES           多机节点数 (默认 1, >1 需配合 RANK/MASTER_ADDR/MASTER_PORT)
 #
@@ -46,18 +45,12 @@ MASTER_ADDR=${MASTER_ADDR:-127.0.0.1}
 MASTER_PORT=${MASTER_PORT:-23457}
 
 # ==================== 模式开关 ====================
-# LOSS_EVAL: 0=NPU融合算子, 1=纯PyTorch(sdpa), 2=最佳实践
 LOSS_EVAL=${LOSS_EVAL:-0}
-
 RUN_INFERENCE=${RUN_INFERENCE:-0}
 
 # ==================== 设备 / Attention ====================
 DEVICE=${DEVICE:-npu}
-if [ "${LOSS_EVAL}" = "1" ]; then
-  ATTN_TYPE=${ATTN_TYPE:-sdpa}
-else
-  ATTN_TYPE=${ATTN_TYPE:-flash_attention_2}
-fi
+ATTN_TYPE=${ATTN_TYPE:-flash_attention_2}
 
 # ==================== 路径 ====================
 MODEL_NAME_OR_PATH=${MODEL_NAME_OR_PATH:-/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu/logs/train_nuplan_6va_v0.2_multi_node}
@@ -70,55 +63,43 @@ EXP_NAME=${EXP_NAME:-train_navsim_vava_with_vision_loss}
 # ==================== DeepSpeed 配置 ====================
 DEEPSPEED_CONFIG=${DEEPSPEED_CONFIG:-scripts/sft/zero2_noffload.json}
 
-# ==================== 训练超参 ====================
+# ==================== 公共训练超参（与V100对齐） ====================
 LR=${LR:-8e-5}
 GRAD_ACCUM=${GRAD_ACCUM:-1}
+BATCH_SIZE=${BATCH_SIZE:-1}
+MAX_STEPS=${MAX_STEPS:-50}
+WARMUP_STEPS=${WARMUP_STEPS:-10}
+GC_SKIP_LAST_LAYERS=${GC_SKIP_LAST_LAYERS:-0}
+MAX_POSITION_EMBEDDINGS=${MAX_POSITION_EMBEDDINGS:-1400}
 
-if [ "${LOSS_EVAL}" = "2" ]; then
-  # 最佳实践: 大batch, GC_SKIP=4
-  BATCH_SIZE=${BATCH_SIZE:-32}
-  MAX_STEPS=${MAX_STEPS:-4000}
-  WARMUP_STEPS=${WARMUP_STEPS:-1}
-  GC_SKIP_LAST_LAYERS=${GC_SKIP_LAST_LAYERS:-4}
-  MAX_POSITION_EMBEDDINGS=${MAX_POSITION_EMBEDDINGS:-1280}
-else
-  # 精度测试: bs=1, GC_SKIP=0
-  BATCH_SIZE=${BATCH_SIZE:-1}
-  MAX_STEPS=${MAX_STEPS:-50}
-  WARMUP_STEPS=${WARMUP_STEPS:-10}
-  GC_SKIP_LAST_LAYERS=${GC_SKIP_LAST_LAYERS:-0}
-  MAX_POSITION_EMBEDDINGS=${MAX_POSITION_EMBEDDINGS:-1400}
-fi
-
-# ==================== 精度 / 日志 / 存盘 ====================
-# 精度由环境变量控制, 默认值跟随 LOSS_EVAL 但用户可覆盖
 FP16=${FP16:-False}
+BF16=${BF16:-False}
+DETERMINISTIC=${DETERMINISTIC:-True}
+LOG_DATA_HASH=${LOG_DATA_HASH:-True}
+LOGGING_STEPS=${LOGGING_STEPS:-1}
+SAVE_STRATEGY=${SAVE_STRATEGY:-no}
+SAVE_STEPS=${SAVE_STEPS:-999999}
+REPORT_TO=${REPORT_TO:-none}
+DATALOADER_NUM_WORKERS=${DATALOADER_NUM_WORKERS:-8}
+EMPTY_CACHE_STEPS=${EMPTY_CACHE_STEPS:-1}
+
+export PYTORCH_NPU_ALLOC_CONF=${PYTORCH_NPU_ALLOC_CONF-expandable_segments:True}
+
+OPEN_NPU=1
+
 if [ "${LOSS_EVAL}" = "2" ]; then
-  BF16=${BF16:-True}
-  DETERMINISTIC=${DETERMINISTIC:-False}
-  LOG_DATA_HASH=${LOG_DATA_HASH:-False}
-  LOGGING_STEPS=${LOGGING_STEPS:-10}
-  SAVE_STRATEGY=${SAVE_STRATEGY:-steps}
-  REPORT_TO=${REPORT_TO:-tensorboard}
-else
-  BF16=${BF16:-False}
-  DETERMINISTIC=${DETERMINISTIC:-True}
-  LOG_DATA_HASH=${LOG_DATA_HASH:-True}
-  LOGGING_STEPS=${LOGGING_STEPS:-1}
-  SAVE_STRATEGY=${SAVE_STRATEGY:-no}
-  REPORT_TO=${REPORT_TO:-none}
-  EXP_NAME=${EXP_NAME:-train_emu3_align}
+  BATCH_SIZE=${BATCH_SIZE:-32}
+  GC_SKIP_LAST_LAYERS=${GC_SKIP_LAST_LAYERS:-4}
+  EMPTY_CACHE_STEPS=${EMPTY_CACHE_STEPS:-9999}
+  export PYTORCH_NPU_ALLOC_CONF=${PYTORCH_NPU_ALLOC_CONF-expandable_segments:False}
+elif [ "${LOSS_EVAL}" = "1" ]; then
+  OPEN_NPU=0
+  ATTN_TYPE=${ATTN_TYPE:-sdpa}
 fi
-SAVE_STEPS=${SAVE_STEPS:-20000}
-DATALOADER_NUM_WORKERS=${DATALOADER_NUM_WORKERS:-12}
-EMPTY_CACHE_STEPS=${EMPTY_CACHE_STEPS:-200}
 
 # ==================== Python 路径 ====================
 export PYTHONPATH="$ROOT:$PYTHONPATH"
 export PYTHONPATH="$ROOT/reference/Emu3:${PYTHONPATH}"
-
-# 注意: PYTORCH_NPU_ALLOC_CONF 用 ${VAR-默认} 而非 ${VAR:-默认}, 空值是"关闭"的合法取值
-export PYTORCH_NPU_ALLOC_CONF=${PYTORCH_NPU_ALLOC_CONF-expandable_segments:True}
 
 # ==================== Emu3 NPU 融合功能配置 ====================
 export GC_SKIP_LAST_LAYERS
@@ -126,8 +107,7 @@ export CPU_AFFINITY_CONF=1
 export DRIVEVLA_SKIP_INDICES_GATHER=${DRIVEVLA_SKIP_INDICES_GATHER:-1}
 export DRIVEVLA_HCCL_PREHEAT=${DRIVEVLA_HCCL_PREHEAT:-1}
 
-# 融合算子: LOSS_EVAL=0/2 开启, LOSS_EVAL=1 关闭
-if [ "${LOSS_EVAL}" = "1" ]; then
+if [ "${OPEN_NPU}" = "0" ]; then
   export EMU3_NPU_RMSNORM=0
   export EMU3_NPU_SWIGLU=0
   export EMU3_NPU_ROPE=0
@@ -148,11 +128,7 @@ export HCCL_DETERMINISTIC=${HCCL_DETERMINISTIC:-TRUE}
 export INF_NAN_MODE_ENABLE=${INF_NAN_MODE_ENABLE:-1}
 export FLAGS_npu_storage_format=${FLAGS_npu_storage_format:-0}
 
-# 确定性参数: LOSS_EVAL=0/1 开启, LOSS_EVAL=2 关闭
-if [ "${LOSS_EVAL}" = "2" ]; then
-  export ATB_MATMUL_SHUFFLE_K_ENABLE=${ATB_MATMUL_SHUFFLE_K_ENABLE:-1}
-  export TASK_QUEUE_ENABLE=${TASK_QUEUE_ENABLE:-2}
-else
+if [ "${DETERMINISTIC}" = "True" ]; then
   export PYTHONHASHSEED=42
   export NCCL_DETERMINISTIC=TRUE
   export TORCH_DETERMINISTIC=1
@@ -162,6 +138,9 @@ else
   export ACL_OP_DETERMINISTIC=1
   export TASK_QUEUE_ENABLE=0
   export ASCEND_LAUNCH_BLOCKING=0
+else
+  export ATB_MATMUL_SHUFFLE_K_ENABLE=${ATB_MATMUL_SHUFFLE_K_ENABLE:-1}
+  export TASK_QUEUE_ENABLE=${TASK_QUEUE_ENABLE:-2}
 fi
 
 # ==================== 多机 HCCL 通信配置 ====================
@@ -206,7 +185,7 @@ echo "  empty_cache_steps:       $EMPTY_CACHE_STEPS"
 echo "  alloc_conf:              ${PYTORCH_NPU_ALLOC_CONF:-<关闭>}"
 echo "  RUN_INFERENCE:           $RUN_INFERENCE"
 echo "  LOSS_EVAL:               $LOSS_EVAL (0=NPU融合算子, 1=纯PyTorch(sdpa), 2=最佳实践)"
-echo "  NPU融合算子:             $([ "${LOSS_EVAL}" = "1" ] && echo "OFF" || echo "ON")"
+echo "  OPEN_NPU:                $OPEN_NPU"
 echo "  HCCL_IFNAME:             $HCCL_IFNAME"
 echo "==================================================================="
 
