@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
-#
+
 # DriveVLA-W0 Emu3 NPU 训练启动脚本
 #
 # 主要环境变量:
-#   LOSS_EVAL        0=融合算子路径 (默认), 1=精度对齐路径 (fp32/sdpa)
-#   MAX_STEPS        训练步数 (融合算子路径默认 4000, 精度对齐路径默认 50)
+#   LOSS_EVAL        0=NPU融合算子(默认), 1=纯PyTorch(sdpa), 2=最佳实践配置
+#   MAX_STEPS        训练步数 (默认: 0/1→50, 2→4000)
 #   NGPUS            单节点卡数 (默认 8)
 #   NNODES           多机节点数 (默认 1, >1 需配合 RANK/MASTER_ADDR/MASTER_PORT)
 #
 # 用法:
-#   LR=8e-5 MAX_STEPS=4000 bash tests/train_base_ar_withou_moe.sh
+#   LOSS_EVAL=2 bash tests/train_base_ar_withou_moe.sh                    # 最佳实践性能训练
+#   LOSS_EVAL=0 BF16=False FP16=False bash tests/train_base_ar_withou_moe.sh  # NPU融合算子精度
+#   LOSS_EVAL=1 BF16=False FP16=False bash tests/train_base_ar_withou_moe.sh  # 纯PyTorch精度(跨平台对齐)
 
 set -euo pipefail
 
@@ -43,10 +45,10 @@ RANK=${RANK:-0}
 MASTER_ADDR=${MASTER_ADDR:-127.0.0.1}
 MASTER_PORT=${MASTER_PORT:-23457}
 
-# ==================== 精度对齐模式开关 ====================
+# ==================== 模式开关 ====================
+# LOSS_EVAL: 0=NPU融合算子, 1=纯PyTorch(sdpa), 2=最佳实践
 LOSS_EVAL=${LOSS_EVAL:-0}
 
-# ==================== 训练后推理 ====================
 RUN_INFERENCE=${RUN_INFERENCE:-0}
 
 # ==================== 设备 / Attention ====================
@@ -70,38 +72,42 @@ DEEPSPEED_CONFIG=${DEEPSPEED_CONFIG:-scripts/sft/zero2_noffload.json}
 
 # ==================== 训练超参 ====================
 LR=${LR:-8e-5}
-if [ "${LOSS_EVAL}" = "1" ]; then
-  BATCH_SIZE=${BATCH_SIZE:-1}
-  MAX_STEPS=${MAX_STEPS:-50}
-  WARMUP_STEPS=${WARMUP_STEPS:-10}
-  GC_SKIP_LAST_LAYERS=${GC_SKIP_LAST_LAYERS:-0}
-  MAX_POSITION_EMBEDDINGS=${MAX_POSITION_EMBEDDINGS:-1400}
-else
+GRAD_ACCUM=${GRAD_ACCUM:-1}
+
+if [ "${LOSS_EVAL}" = "2" ]; then
+  # 最佳实践: 大batch, GC_SKIP=4
   BATCH_SIZE=${BATCH_SIZE:-32}
   MAX_STEPS=${MAX_STEPS:-4000}
   WARMUP_STEPS=${WARMUP_STEPS:-1}
   GC_SKIP_LAST_LAYERS=${GC_SKIP_LAST_LAYERS:-4}
   MAX_POSITION_EMBEDDINGS=${MAX_POSITION_EMBEDDINGS:-1280}
+else
+  # 精度测试: bs=1, GC_SKIP=0
+  BATCH_SIZE=${BATCH_SIZE:-1}
+  MAX_STEPS=${MAX_STEPS:-50}
+  WARMUP_STEPS=${WARMUP_STEPS:-10}
+  GC_SKIP_LAST_LAYERS=${GC_SKIP_LAST_LAYERS:-0}
+  MAX_POSITION_EMBEDDINGS=${MAX_POSITION_EMBEDDINGS:-1400}
 fi
-GRAD_ACCUM=${GRAD_ACCUM:-1}
 
 # ==================== 精度 / 日志 / 存盘 ====================
+# 精度由环境变量控制, 默认值跟随 LOSS_EVAL 但用户可覆盖
 FP16=${FP16:-False}
-if [ "${LOSS_EVAL}" = "1" ]; then
-  BF16=${BF16:-False}
-  DETERMINISTIC=${DETERMINISTIC:-True}
-  LOG_DATA_HASH=${LOG_DATA_HASH:-True}
-  LOGGING_STEPS=${LOGGING_STEPS:-1}
-  SAVE_STRATEGY=${SAVE_STRATEGY:-no}
-  REPORT_TO=${REPORT_TO:-none}
-  EXP_NAME=${EXP_NAME:-train_emu3_align_fp32}
-else
+if [ "${LOSS_EVAL}" = "2" ]; then
   BF16=${BF16:-True}
   DETERMINISTIC=${DETERMINISTIC:-False}
   LOG_DATA_HASH=${LOG_DATA_HASH:-False}
   LOGGING_STEPS=${LOGGING_STEPS:-10}
   SAVE_STRATEGY=${SAVE_STRATEGY:-steps}
   REPORT_TO=${REPORT_TO:-tensorboard}
+else
+  BF16=${BF16:-False}
+  DETERMINISTIC=${DETERMINISTIC:-True}
+  LOG_DATA_HASH=${LOG_DATA_HASH:-True}
+  LOGGING_STEPS=${LOGGING_STEPS:-1}
+  SAVE_STRATEGY=${SAVE_STRATEGY:-no}
+  REPORT_TO=${REPORT_TO:-none}
+  EXP_NAME=${EXP_NAME:-train_emu3_align}
 fi
 SAVE_STEPS=${SAVE_STEPS:-20000}
 DATALOADER_NUM_WORKERS=${DATALOADER_NUM_WORKERS:-12}
@@ -120,7 +126,7 @@ export CPU_AFFINITY_CONF=1
 export DRIVEVLA_SKIP_INDICES_GATHER=${DRIVEVLA_SKIP_INDICES_GATHER:-1}
 export DRIVEVLA_HCCL_PREHEAT=${DRIVEVLA_HCCL_PREHEAT:-1}
 
-# 融合算子 (modeling_emu3.py / npu_fused_ops.py 读取)
+# 融合算子: LOSS_EVAL=0/2 开启, LOSS_EVAL=1 关闭
 if [ "${LOSS_EVAL}" = "1" ]; then
   export EMU3_NPU_RMSNORM=0
   export EMU3_NPU_SWIGLU=0
@@ -142,7 +148,11 @@ export HCCL_DETERMINISTIC=${HCCL_DETERMINISTIC:-TRUE}
 export INF_NAN_MODE_ENABLE=${INF_NAN_MODE_ENABLE:-1}
 export FLAGS_npu_storage_format=${FLAGS_npu_storage_format:-0}
 
-if [ "${LOSS_EVAL}" = "1" ]; then
+# 确定性参数: LOSS_EVAL=0/1 开启, LOSS_EVAL=2 关闭
+if [ "${LOSS_EVAL}" = "2" ]; then
+  export ATB_MATMUL_SHUFFLE_K_ENABLE=${ATB_MATMUL_SHUFFLE_K_ENABLE:-1}
+  export TASK_QUEUE_ENABLE=${TASK_QUEUE_ENABLE:-2}
+else
   export PYTHONHASHSEED=42
   export NCCL_DETERMINISTIC=TRUE
   export TORCH_DETERMINISTIC=1
@@ -152,9 +162,6 @@ if [ "${LOSS_EVAL}" = "1" ]; then
   export ACL_OP_DETERMINISTIC=1
   export TASK_QUEUE_ENABLE=0
   export ASCEND_LAUNCH_BLOCKING=0
-else
-  export ATB_MATMUL_SHUFFLE_K_ENABLE=${ATB_MATMUL_SHUFFLE_K_ENABLE:-1}
-  export TASK_QUEUE_ENABLE=${TASK_QUEUE_ENABLE:-2}
 fi
 
 # ==================== 多机 HCCL 通信配置 ====================
@@ -198,7 +205,8 @@ echo "  logging / save:          每 $LOGGING_STEPS 步 / $SAVE_STRATEGY ($SAVE_
 echo "  empty_cache_steps:       $EMPTY_CACHE_STEPS"
 echo "  alloc_conf:              ${PYTORCH_NPU_ALLOC_CONF:-<关闭>}"
 echo "  RUN_INFERENCE:           $RUN_INFERENCE"
-echo "  LOSS_EVAL:               $LOSS_EVAL (0=融合算子路径, 1=精度对齐路径 fp32/sdpa)"
+echo "  LOSS_EVAL:               $LOSS_EVAL (0=NPU融合算子, 1=纯PyTorch(sdpa), 2=最佳实践)"
+echo "  NPU融合算子:             $([ "${LOSS_EVAL}" = "1" ] && echo "OFF" || echo "ON")"
 echo "  HCCL_IFNAME:             $HCCL_IFNAME"
 echo "==================================================================="
 

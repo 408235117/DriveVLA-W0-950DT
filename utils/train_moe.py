@@ -593,11 +593,8 @@ def train():
             print("[HCCL] 默认组 communicator 预热完成 (dummy all_gather)")
 
     # Check if resuming from checkpoint
-    if list(pathlib.Path(training_args.output_dir).glob("checkpoint-*")):
-        trainer.train(resume_from_checkpoint=True)
-    else:
-        trainer.train()
-
+    # 与V100对齐，不自动恢复checkpoint
+    trainer.train()
     # Save model and training state
     trainer.save_state()
     device_synchronize()
