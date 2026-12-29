@@ -356,7 +356,7 @@ def load_model(model_args, model_config, training_args):
     # is read-only, so set the underscore attr directly (both load paths).
     model_config._attn_implementation = attn_impl
     # Model load dtype: bf16 by default; fall back to fp16 when --bf16 False
-    # --fp16 True (aligns with V100, which only supports fp16). Both load
+    # --fp16 True when bf16 unavailable. Both load
     # paths share this dtype so from_scratch / from_pretrained stay consistent.
     _load_dtype = torch.bfloat16 if training_args.bf16 else (
         torch.float16 if training_args.fp16 else None)
@@ -592,8 +592,6 @@ def train():
         if dist.get_rank() == 0:
             print("[HCCL] 默认组 communicator 预热完成 (dummy all_gather)")
 
-    # Check if resuming from checkpoint
-    # 与V100对齐，不自动恢复checkpoint
     trainer.train()
     # Save model and training state
     trainer.save_state()

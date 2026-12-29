@@ -63,7 +63,7 @@ EXP_NAME=${EXP_NAME:-train_navsim_vava_with_vision_loss}
 # ==================== DeepSpeed 配置 ====================
 DEEPSPEED_CONFIG=${DEEPSPEED_CONFIG:-scripts/sft/zero2_noffload.json}
 
-# ==================== 公共训练超参（与V100对齐） ====================
+# ==================== 公共训练超参 ====================
 LR=${LR:-8e-5}
 GRAD_ACCUM=${GRAD_ACCUM:-1}
 BATCH_SIZE=${BATCH_SIZE:-1}
