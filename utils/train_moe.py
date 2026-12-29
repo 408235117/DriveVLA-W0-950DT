@@ -136,19 +136,18 @@ class LoggingTrainer(tf.Trainer):
 
     def create_optimizer(self):
         opt = super().create_optimizer()
-        # NpuFusedAdamW: enabled by default on NPU (verified in clean config).
+        # NPU 用 NpuFusedAdamW, 但 ZeRO-2 下每步重赋值 .grad 会导致读陈旧梯度发散,
+        # NpuFusedAdamWZeRO2 wrapper 修复该缺陷 (见 npu_fused_adamw_zero2.py)。
         if _device_type == "npu":
-            from torch_npu.optim import NpuFusedAdamW
-            fused_opt = NpuFusedAdamW(
+            from utils.npu_fused_adamw_zero2 import NpuFusedAdamWZeRO2
+            opt = NpuFusedAdamWZeRO2(
                 self.model.parameters(),
                 lr=self.args.learning_rate,
                 betas=(self.args.adam_beta1, self.args.adam_beta2),
                 eps=self.args.adam_epsilon,
                 weight_decay=self.args.weight_decay,
             )
-            print(f"[NPU] Optimizer replaced: {type(opt).__name__} -> NpuFusedAdamW")
-            return fused_opt
-        print(f"[NPU] Optimizer: {type(opt).__name__} (NpuFusedAdamW disabled, device={_device_type})")
+        print(f"[Opt] {type(opt).__name__} (device={_device_type})")
         return opt
 
     # Non-model keys added by VAVA/AR datasets that Emu3MoE.forward() doesn't accept.
